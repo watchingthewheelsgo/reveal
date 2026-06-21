@@ -149,6 +149,31 @@ async def lifespan(app: FastAPI):
             settings.twitter_digest_timezone,
         )
 
+    # Hourly opportunity brief for human review of candidate trading ideas.
+    if settings.opportunity_brief_enabled:
+
+        async def opportunity_brief_job():
+            from server.opportunities import (
+                build_hourly_opportunity_brief,
+                format_opportunity_brief,
+            )
+
+            logger.info("Running opportunity brief...")
+            tg = telegram_bot if telegram_bot else feishu_bot
+            if not tg:
+                return
+            brief = await build_hourly_opportunity_brief()
+            if not brief.candidates and not settings.opportunity_brief_push_empty:
+                logger.info("Opportunity brief skipped: no candidates")
+                return
+            await tg.push_to_admin(format_opportunity_brief(brief))
+
+        scheduler.register_interval(
+            "opportunity_brief",
+            opportunity_brief_job,
+            settings.opportunity_brief_interval_seconds,
+        )
+
     # Twitter monitor
     async def twitter_monitor_job():
         from config.settings import get_settings

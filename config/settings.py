@@ -94,6 +94,20 @@ class Settings(BaseSettings):
     twitter_digest_enabled: bool = Field(default=True, alias="TWITTER_DIGEST_ENABLED")
     twitter_digest_time: str = Field(default="17:00", alias="TWITTER_DIGEST_TIME")
     twitter_digest_timezone: str = Field(default="Asia/Shanghai", alias="TWITTER_DIGEST_TIMEZONE")
+    opportunity_brief_enabled: bool = Field(default=True, alias="OPPORTUNITY_BRIEF_ENABLED")
+    opportunity_brief_interval_seconds: int = Field(
+        default=3600, alias="OPPORTUNITY_BRIEF_INTERVAL_SECONDS"
+    )
+    opportunity_brief_lookback_minutes: int = Field(
+        default=60, alias="OPPORTUNITY_BRIEF_LOOKBACK_MINUTES"
+    )
+    opportunity_brief_max_candidates: int = Field(
+        default=0, alias="OPPORTUNITY_BRIEF_MAX_CANDIDATES"
+    )
+    opportunity_brief_low_confidence_limit: int = Field(
+        default=10, alias="OPPORTUNITY_BRIEF_LOW_CONFIDENCE_LIMIT"
+    )
+    opportunity_brief_push_empty: bool = Field(default=False, alias="OPPORTUNITY_BRIEF_PUSH_EMPTY")
     reddit_enabled: bool = Field(default=False, alias="REDDIT_ENABLED")
     reddit_monitor_interval: int = Field(default=1800, alias="REDDIT_MONITOR_INTERVAL")
     reddit_fetch_min_interval: int = Field(default=900, alias="REDDIT_FETCH_MIN_INTERVAL")
@@ -335,6 +349,9 @@ class Settings(BaseSettings):
     @field_validator(
         "twitter_monitor_interval",
         "twitter_fetch_min_interval",
+        "opportunity_brief_interval_seconds",
+        "opportunity_brief_lookback_minutes",
+        "opportunity_brief_low_confidence_limit",
         "reddit_monitor_interval",
         "reddit_fetch_min_interval",
         "reddit_post_fetch_limit",
@@ -349,6 +366,13 @@ class Settings(BaseSettings):
     def validate_positive_interval(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("interval values must be positive")
+        return value
+
+    @field_validator("opportunity_brief_max_candidates")
+    @classmethod
+    def validate_non_negative_limit(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("must be non-negative; use 0 for unlimited")
         return value
 
     @field_validator(

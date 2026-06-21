@@ -121,6 +121,28 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.longbridge_movers_market, "US")
         self.assertEqual(settings.longbridge_movers_interval_seconds, 300)
 
+    def test_opportunity_brief_settings_are_configurable(self):
+        with patch.dict(
+            os.environ,
+            {
+                "OPPORTUNITY_BRIEF_ENABLED": "true",
+                "OPPORTUNITY_BRIEF_INTERVAL_SECONDS": "1800",
+                "OPPORTUNITY_BRIEF_LOOKBACK_MINUTES": "90",
+                "OPPORTUNITY_BRIEF_MAX_CANDIDATES": "3",
+                "OPPORTUNITY_BRIEF_LOW_CONFIDENCE_LIMIT": "7",
+                "OPPORTUNITY_BRIEF_PUSH_EMPTY": "false",
+            },
+            clear=False,
+        ):
+            settings = self.build_settings()
+
+        self.assertTrue(settings.opportunity_brief_enabled)
+        self.assertEqual(settings.opportunity_brief_interval_seconds, 1800)
+        self.assertEqual(settings.opportunity_brief_lookback_minutes, 90)
+        self.assertEqual(settings.opportunity_brief_max_candidates, 3)
+        self.assertEqual(settings.opportunity_brief_low_confidence_limit, 7)
+        self.assertFalse(settings.opportunity_brief_push_empty)
+
     def test_invalid_schedule_time_fails_fast(self):
         with patch.dict(os.environ, {"DAILY_BRIEFING_TIME": "8am"}, clear=False):
             with self.assertRaises(ValidationError):
@@ -269,6 +291,7 @@ class CommandRouterTest(unittest.TestCase):
                 "x",
                 "reddit",
                 "task",
+                "opportunities",
                 "alert",
                 "movers",
             },

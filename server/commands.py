@@ -790,6 +790,30 @@ async def cmd_task(ctx: BotContext, adapter):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Opportunity Brief Commands
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+async def cmd_opportunities(ctx: BotContext, adapter):
+    """Generate an opportunity-oriented brief: /opportunities [lookback_minutes]."""
+    lookback = None
+    if ctx.args and ctx.args[0].isdigit():
+        lookback = max(15, min(24 * 60, int(ctx.args[0])))
+    try:
+        from server.opportunities import generate_hourly_opportunity_brief
+
+        await adapter.send_message(ctx.chat_id, "🔎 正在生成机会简报...")
+        text = await generate_hourly_opportunity_brief(lookback_minutes=lookback)
+        await adapter.send_message(ctx.chat_id, text)
+    except Exception as exc:
+        logger.exception("Opportunity brief command failed")
+        await adapter.send_message(
+            ctx.chat_id,
+            f"❌ 机会简报生成失败：{type(exc).__name__}: {exc}",
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Alert Commands
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -939,6 +963,7 @@ def register_all_commands(router, adapter):
             "x": lambda ctx: cmd_twatch(ctx, adapter),
             "reddit": lambda ctx: cmd_reddit_watch(ctx, adapter),
             "task": lambda ctx: cmd_task(ctx, adapter),
+            "opportunities": lambda ctx: cmd_opportunities(ctx, adapter),
             "alert": lambda ctx: cmd_alert(ctx, adapter),
             "movers": lambda ctx: cmd_movers(ctx, adapter),
         }

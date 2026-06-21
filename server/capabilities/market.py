@@ -64,6 +64,54 @@ async def get_technical_analysis_payload(ticker: str) -> dict[str, Any] | None:
     }
 
 
+async def get_verified_market_snapshot_payload(ticker: str) -> dict[str, Any]:
+    """Build a deterministic market evidence pack for research Agent runs."""
+
+    ticker = ticker.upper().strip().lstrip("$")
+    quote = await get_stock_quote_payload(ticker)
+    technical = await get_technical_analysis_payload(ticker)
+    news = await get_stock_news_payload(ticker, limit=5)
+    research_history = await get_research_history_payload(ticker, limit=3)
+    portfolio_positions = await get_portfolio_payload()
+    portfolio_matches = [
+        item for item in portfolio_positions if str(item.get("ticker", "")).upper() == ticker
+    ]
+
+    missing_data: list[str] = []
+    if not quote:
+        missing_data.append("quote")
+    if not technical:
+        missing_data.append("technical")
+    if not news:
+        missing_data.append("news")
+    if not research_history:
+        missing_data.append("research_history")
+
+    if quote or technical:
+        status = "partial" if missing_data else "ok"
+    else:
+        status = "NO_DATA_AVAILABLE"
+
+    return {
+        "ticker": ticker,
+        "status": status,
+        "source_of_truth": (
+            "Use this snapshot for exact quote, technical, portfolio-hit, "
+            "recent-news, and research-history claims. Do not estimate missing fields."
+        ),
+        "quote": quote,
+        "technical": technical,
+        "recent_news": news,
+        "portfolio_matches": portfolio_matches,
+        "research_history": research_history,
+        "missing_data": missing_data,
+        "no_data_policy": (
+            "If status is NO_DATA_AVAILABLE or a field is listed in missing_data, "
+            "state that limitation explicitly and do not fabricate values."
+        ),
+    }
+
+
 async def get_stock_news_payload(ticker: str, limit: int = 10) -> list[dict[str, Any]]:
     from server.stock.data import fetch_news
 

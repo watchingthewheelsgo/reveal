@@ -100,6 +100,14 @@ def get_system_status_payload() -> dict[str, Any]:
         "scheduler": {
             "timezone": settings.scheduler_timezone,
             "daily_briefing_time": settings.daily_briefing_time,
+            "opportunity_brief_enabled": settings.opportunity_brief_enabled,
+            "opportunity_brief_interval_seconds": settings.opportunity_brief_interval_seconds,
+            "opportunity_brief_lookback_minutes": settings.opportunity_brief_lookback_minutes,
+            "opportunity_brief_max_candidates": settings.opportunity_brief_max_candidates,
+            "opportunity_brief_low_confidence_limit": (
+                settings.opportunity_brief_low_confidence_limit
+            ),
+            "opportunity_brief_push_empty": settings.opportunity_brief_push_empty,
         },
         "alerts": {
             "enabled": settings.alert_enabled,
@@ -151,6 +159,12 @@ def format_system_status(payload: dict[str, Any]) -> str:
             f"interval {reddit['monitor_interval_seconds']}s",
             f"时区: {scheduler['timezone']}",
             f"每日简报: {scheduler['daily_briefing_time']} {scheduler['timezone']}",
+            f"机会简报: {_flag(scheduler['opportunity_brief_enabled'])} "
+            f"every {scheduler['opportunity_brief_interval_seconds']}s, "
+            f"lookback {scheduler['opportunity_brief_lookback_minutes']}m, "
+            f"max {_limit_text(scheduler['opportunity_brief_max_candidates'])}, "
+            f"low {scheduler['opportunity_brief_low_confidence_limit']}, "
+            f"empty {_flag(scheduler['opportunity_brief_push_empty'])}",
             f"日报: {_flag(twitter['digest_enabled'])} "
             f"{twitter['digest_time']} {twitter['digest_timezone']}",
             f"告警: {_flag(alerts['enabled'])} every {alerts['interval_minutes']}m",
@@ -165,3 +179,7 @@ def format_system_status(payload: dict[str, Any]) -> str:
 
 def _flag(value: bool) -> str:
     return "✅" if value else "❌"
+
+
+def _limit_text(value: int) -> str:
+    return "unlimited" if value <= 0 else str(value)

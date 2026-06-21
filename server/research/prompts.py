@@ -10,6 +10,12 @@ from server.capabilities.registry import (
 from server.db.models import ConversationMessage, ResearchSession, SocialPost
 from server.events.types import compact_event_context
 from server.research.market_skills import market_skill_prompt_context
+from server.research.workflow import (
+    ResearchRequest,
+    agent_research_workflow_contract,
+    compile_research_prompt,
+    research_output_contract,
+)
 from server.social.events import event_from_social_post
 
 _ALL_MCP_TOOLS = agent_mcp_tool_names()
@@ -38,95 +44,128 @@ def agent_system_prompt(allowed_tools: list[str]) -> str:
         "8. 必须通过真实工具调用获取数据；不要在正文中输出 JSON 形式的 tool/arguments 伪调用。\n"
         "9. 你正在处理当前请求；除非用户询问命令用法，不要建议用户改用 /research、/topic "
         "或其他命令来完成同一个问题。\n"
-        "10. 最终答案末尾追加一行机器可读元数据，格式必须是 "
+        "10. 研究/解释类输出默认先给结论、证据、技术面、证伪条件和下一步；"
+        "不要写冗长背景报告，除非用户明确要求深度展开。\n"
+        "11. 涉及 ticker 的研究优先调用 verified_market_snapshot，作为行情、技术面、"
+        "近期新闻、历史研究和持仓命中的确定性证据包。\n"
+        "12. 最终答案末尾追加一行机器可读元数据，格式必须是 "
         'REVEAL_METADATA: {"mentioned_tickers":["NVDA"],"confidence":"high"}。'
         "mentioned_tickers 只放你在工具结果或证据中确认相关的 ticker；如果没有则为空数组。"
     )
 
 
 def deep_prompt(post: SocialPost, focus: str) -> str:
-    return f"""请围绕下面这条 Twitter/X 更新做深度研究。
-
-如果推文提到了具体股票，请用 stock_quote / technical_analysis 查数据。
-用 portfolio 查看用户是否持有相关标的。
-用 WebSearch 搜索外部证据，覆盖背景、可信度、潜在影响、反方观点。
+    context = post_context(post)
+    return compile_research_prompt(
+        ResearchRequest(
+            mode="social_event",
+            user_query="围绕这条 Twitter/X 或 Reddit 更新做深度研究。",
+            focus=focus or "背景、可信度、潜在影响、反方观点、后续观察点",
+            source_context=context,
+            known_tickers=[str(value) for value in (post.mentioned_tickers or [])],
+        ),
+        f"""请围绕下面这条 Twitter/X 或 Reddit 更新做深度研究。
 
 原始更新:
-{post_context(post)}
+{context}
 
 研究重点:
-{focus or "背景、可信度、潜在影响、反方观点、后续观察点"}
-"""
+{focus or "背景、可信度、潜在影响、反方观点、后续观察点"}""",
+    )
 
 
 def ask_prompt(post: SocialPost, question: str) -> str:
-    return f"""请基于下面这条 Twitter/X 更新回答用户问题。
-
-需要数据时使用内部工具 (stock_quote, portfolio 等)，需要外部信息时用 WebSearch。
+    context = post_context(post)
+    return compile_research_prompt(
+        ResearchRequest(
+            mode="followup",
+            user_query=question,
+            source_context=context,
+            known_tickers=[str(value) for value in (post.mentioned_tickers or [])],
+        ),
+        f"""请基于下面这条 Twitter/X 或 Reddit 更新回答用户问题。
 
 原始更新:
-{post_context(post)}
+{context}
 
 用户问题:
-{question}
-"""
+{question}""",
+    )
 
 
 def topic_prompt(post: SocialPost, message: str) -> str:
-    return f"""当前对话绑定下面这条 Twitter/X 更新。请回答用户的新问题。
-
-需要数据时使用内部工具，需要外部信息时用 WebSearch。
+    context = post_context(post)
+    return compile_research_prompt(
+        ResearchRequest(
+            mode="followup",
+            user_query=message,
+            source_context=context,
+            known_tickers=[str(value) for value in (post.mentioned_tickers or [])],
+        ),
+        f"""当前对话绑定下面这条 Twitter/X 或 Reddit 更新。请回答用户的新问题。
 保持多轮研究上下文，不要把回答降级成简单摘要。
 
 原始更新:
-{post_context(post)}
+{context}
 
 用户消息:
-{message}
-"""
+{message}""",
+    )
 
 
 def freeform_prompt(query: str, focus: str) -> str:
-    return f"""用户有一个问题需要你帮忙研究。
-
-请先用 portfolio 工具查看用户持仓，再结合其他工具和 WebSearch 给出个性化回答。
+    return compile_research_prompt(
+        ResearchRequest(
+            mode="freeform",
+            user_query=query,
+            focus=focus or "综合分析",
+        ),
+        f"""用户有一个问题需要你帮忙研究。
 
 用户问题:
 {query}
 
 研究重点:
-{focus or "综合分析"}
-"""
+{focus or "综合分析"}""",
+    )
 
 
 def ticker_prompt(ticker: str, focus: str) -> str:
-    return f"""请对 {ticker} 做深度研究。
-
-请依次:
-1. 用 technical_analysis 查技术指标
-2. 用 stock_news 查最近新闻
-3. 用 portfolio 查用户是否持有
-4. 用 research_history 查过去的研究结论
-5. 用 WebSearch 补充最新信息
-6. 综合以上给出全面分析
+    normalized = ticker.upper().strip().lstrip("$")
+    return compile_research_prompt(
+        ResearchRequest(
+            mode="ticker",
+            user_query=f"深度研究 {normalized}",
+            focus=focus or "综合分析: 技术面、基本面、催化剂、风险",
+            ticker=normalized,
+            known_tickers=[normalized],
+        ),
+        f"""请对 {normalized} 做深度研究。
 
 研究重点:
-{focus or "综合分析: 技术面、基本面、催化剂、风险"}
-"""
+{focus or "综合分析: 技术面、基本面、催化剂、风险"}""",
+    )
 
 
 def freeform_followup_prompt(topic: ResearchSession, message: str) -> str:
     label = "Agent 会话" if topic.source_type == "agent" else "自由研究线程"
-    return f"""当前对话是一个{label}。
+    session_context = f"研究主题: {topic.topic or topic.source_query or ''}"
+    return compile_research_prompt(
+        ResearchRequest(
+            mode="followup",
+            user_query=message,
+            session_context=session_context,
+            known_tickers=[str(value) for value in (topic.mentioned_tickers or [])],
+        ),
+        f"""当前对话是一个{label}。
 
-研究主题: {topic.topic or topic.source_query or ""}
+{session_context}
 
-需要数据时请使用内部工具 (stock_quote, portfolio 等) 和 WebSearch。
 保持多轮研究上下文，不要把回答降级成简单摘要。
 
 用户消息:
-{message}
-"""
+{message}""",
+    )
 
 
 def agent_message_prompt(topic: ResearchSession, message: str, platform: str = "auto") -> str:
@@ -148,6 +187,13 @@ Reveal 的能力以 MCP tools 暴露给你。请根据用户意图选择真实�
 结合 Reveal MCP 工具和 WebSearch/WebFetch。
 3. 如果意图不明确，向用户追问一个具体澄清问题。
 4. 最终只返回用户可读的中文结果，不要输出伪 function_calls/XML/JSON 工具调用文本。
+5. 研究/解释/比较类输出遵循下面的简洁研究结构；简单工具操作只返回操作结果。
+
+研究类 workflow:
+{agent_research_workflow_contract()}
+
+输出要求:
+{research_output_contract()}
 
 会话主题: {topic.topic or topic.source_query or ""}
 
@@ -186,6 +232,9 @@ def resume_rebuild_prompt(
 
 当前任务:
 {prompt}
+
+输出要求:
+{research_output_contract()}
 """
 
 
@@ -205,6 +254,9 @@ def resume_rebuild_freeform_prompt(
 
 当前任务:
 {prompt}
+
+输出要求:
+{research_output_contract()}
 """
 
 

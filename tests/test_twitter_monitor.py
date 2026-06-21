@@ -98,6 +98,22 @@ class MarketProcessor:
         )
 
 
+class NonInterruptingMarketProcessor:
+    async def analyze(self, context: str, author: str = "") -> TweetAnalysis:
+        return TweetAnalysis(
+            summary=f"{author} 提到一条需要观察的市场讨论。",
+            translation=None,
+            mentioned_tickers=["SPY"],
+            topics=["市场情绪"],
+            sentiment="neutral",
+            urgency="medium",
+            urgency_reason="市场相关，但缺少明确交易窗口。",
+            is_market_relevant=True,
+            is_noteworthy=False,
+            attention_reason="市场相关，但不需要实时打断。",
+        )
+
+
 class GenericEventProcessor:
     async def analyze(self, context: str, author: str = "") -> TweetAnalysis:
         return TweetAnalysis(
@@ -691,6 +707,43 @@ class TwitterMonitorTest(unittest.IsolatedAsyncioTestCase):
             ).scalar_one()
 
         self.assertFalse(post.is_pushed)
+
+    async def test_monitor_holds_non_interrupting_market_updates_for_hourly_brief(self):
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            session.add(TwitterState(username="alice", last_tweet_epoch=100))
+            await session.commit()
+
+        async def fake_fetch_user_tweets(username: str, count: int = 20, cursor: str | None = None):
+            return {
+                "screen_name": username,
+                "latest_tweets": [
+                    {
+                        "tweetID": "151",
+                        "date_epoch": 151,
+                        "text": "Market participants discuss a possible SPY sentiment shift.",
+                    },
+                ],
+            }
+
+        adapter = DummyAdapter()
+        with patch("server.social.monitor.fetch_user_tweets", new=fake_fetch_user_tweets):
+            total = await run_twitter_monitor(
+                ["alice"],
+                adapter,
+                NonInterruptingMarketProcessor(),
+            )
+
+        self.assertEqual(total, 0)
+        self.assertEqual(adapter.cards, [])
+        async with session_factory() as session:
+            post = (
+                await session.execute(select(SocialPost).where(SocialPost.tweet_id == "151"))
+            ).scalar_one()
+
+        self.assertFalse(post.is_pushed)
+        self.assertEqual(post.mentioned_tickers, ["SPY"])
+        self.assertEqual(post.urgency, "medium")
 
     async def test_monitor_groups_similar_news_across_accounts(self):
         session_factory = get_session_factory()

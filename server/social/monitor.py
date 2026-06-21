@@ -566,6 +566,7 @@ async def push_relevant_tweet_cards(
     posts: list[SocialPost],
     adapter: BotAdapter,
     llm_processor=None,
+    realtime_only: bool = False,
 ) -> list[SocialPost]:
     """Filter social updates and push only market-relevant cards, grouped by story."""
     if not posts:
@@ -584,6 +585,19 @@ async def push_relevant_tweet_cards(
 
     cross_ref = await _cross_reference_posts(relevant_posts)
     grouped_posts = await _group_relevant_social_posts(relevant_posts, llm_processor)
+    if realtime_only:
+        realtime_groups = [
+            group for group in grouped_posts if _tweet_signal_should_realtime_push(group, cross_ref)
+        ]
+        skipped_groups = len(grouped_posts) - len(realtime_groups)
+        if skipped_groups:
+            logger.info(
+                "Realtime social gate held {} of {} relevant groups for hourly brief",
+                skipped_groups,
+                len(grouped_posts),
+            )
+        grouped_posts = realtime_groups
+
     pushed_posts: list[SocialPost] = []
     for group in grouped_posts:
         try:
@@ -825,6 +839,7 @@ async def run_twitter_monitor(
             candidates,
             adapter,
             llm_processor=llm_processor,
+            realtime_only=True,
         )
         await mark_tweet_posts_pushed(pushed_posts)
 
@@ -1312,6 +1327,18 @@ def _tweet_signal_card_template(posts: list[SocialPost]) -> str:
 
 def _tweet_signal_is_high_priority(posts: list[SocialPost]) -> bool:
     return any(post.is_noteworthy or post.urgency == "high" for post in posts)
+
+
+def _tweet_signal_should_realtime_push(
+    posts: list[SocialPost],
+    cross_ref: dict[int, dict],
+) -> bool:
+    """Return whether a social story should interrupt the user immediately."""
+
+    return _tweet_signal_is_high_priority(posts) or _tweet_signal_has_personal_match(
+        posts,
+        cross_ref,
+    )
 
 
 def _tweet_signal_cross_ref_matches(

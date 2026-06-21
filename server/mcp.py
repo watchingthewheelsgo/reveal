@@ -63,6 +63,15 @@ async def technical_analysis(ticker: str) -> str:
 
 
 @mcp.tool()
+async def verified_market_snapshot(ticker: str) -> str:
+    """获取研究用确定性行情证据包：报价、技术面、新闻、历史研究、持仓命中。"""
+    from server.capabilities.market import get_verified_market_snapshot_payload
+
+    await _ensure_database()
+    return json.dumps(await get_verified_market_snapshot_payload(ticker), ensure_ascii=False)
+
+
+@mcp.tool()
 async def stock_news(ticker: str, limit: int = 10) -> str:
     """获取股票最近新闻（来源: Finnhub）。"""
     from server.capabilities.market import get_stock_news_payload
@@ -372,6 +381,18 @@ async def daily_briefing() -> str:
 
     await _ensure_database()
     return await generate_daily_briefing()
+
+
+@mcp.tool()
+async def opportunity_brief(lookback_minutes: int = 60, max_candidates: int = 0) -> str:
+    """生成机会简报：聚合社交消息、市场异动和技术面上下文。max_candidates=0 表示不限。"""
+    from server.opportunities import generate_hourly_opportunity_brief
+
+    await _ensure_database()
+    return await generate_hourly_opportunity_brief(
+        lookback_minutes=lookback_minutes,
+        max_candidates=max_candidates,
+    )
 
 
 @mcp.tool()

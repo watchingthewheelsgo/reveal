@@ -173,6 +173,7 @@ EXTERNAL_SERVICES: tuple[ExternalServiceSpec, ...] = (
             "REDDIT_MONITOR_INTERVAL",
             "DAILY_BRIEFING_TIME",
             "TWITTER_DIGEST_TIME",
+            "OPPORTUNITY_BRIEF_INTERVAL_SECONDS",
         ),
     ),
 )
@@ -253,6 +254,23 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         agent_tools=("mcp__reveal__technical_analysis",),
         external_services=("market.yfinance", "mcp.reveal"),
         usage="自然语言: 看一下 NVDA 技术指标",
+    ),
+    CapabilitySpec(
+        id="stock.verified_snapshot",
+        title="研究行情证据包",
+        kind="tool",
+        group="股票",
+        description="为研究 Agent 一次性提供报价、技术面、近期新闻、历史研究和持仓命中。",
+        natural_examples=("给 NVDA 做研究证据包", "研究 TSLA 前先拿行情快照"),
+        required_args=("ticker",),
+        agent_tools=("mcp__reveal__verified_market_snapshot",),
+        external_services=(
+            "market.finnhub",
+            "market.yfinance",
+            "database.app",
+            "mcp.reveal",
+        ),
+        usage="Agent 研究涉及 ticker 时优先调用。",
     ),
     CapabilitySpec(
         id="stock.news",
@@ -540,6 +558,28 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         agent_tools=("mcp__reveal__daily_briefing",),
         external_services=("market.finnhub", "market.yfinance", "database.app", "mcp.reveal"),
         usage="自动每日执行；也可自然语言请求市场简报。",
+    ),
+    CapabilitySpec(
+        id="briefing.opportunity",
+        title="机会简报",
+        kind="workflow",
+        group="股票",
+        description=(
+            "每小时聚合社交消息、Reddit/Twitter 观点、Longbridge 异动和技术面上下文，"
+            "产出人工审核用的候选交易机会板。"
+        ),
+        slash_commands=("opportunities",),
+        natural_examples=("机会简报", "过去一小时有没有值得关注的机会", "看看最近有什么交易信号"),
+        agent_tools=("mcp__reveal__opportunity_brief",),
+        external_services=(
+            "database.app",
+            "market.finnhub",
+            "market.yfinance",
+            "market.longbridge",
+            "mcp.reveal",
+        ),
+        usage="/opportunities [lookback_minutes]；后台默认每小时执行。",
+        side_effects="只生成候选和提醒，不写入交易记录，不代表买卖指令。",
     ),
 )
 
