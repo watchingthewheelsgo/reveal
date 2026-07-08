@@ -57,8 +57,26 @@ class ResearchProgressReporterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result_card["header"]["title"]["content"], "Reveal · 研究结果")
         self.assertEqual(result_card["elements"][0]["tag"], "note")
         self.assertIn("继续回复本话题即可追问", str(result_card["elements"][0]))
+        self.assertIn("研究流程", str(result_card["elements"]))
         self.assertIn("这是研究结论", str(result_card["elements"]))
         self.assertFalse(adapter.messages)
+
+    async def test_progress_updates_show_research_stages(self):
+        adapter = FakeProgressAdapter()
+        reporter = ResearchProgressReporter(cast(BotAdapter, adapter), "chat-1", "root-msg")
+
+        await reporter.start("Agent 处理中...")
+        await reporter.on_progress("tool_use", "工具: verified_market_snapshot")
+        await reporter.on_progress("tool_use", "工具: market_skill_catalog")
+
+        self.assertGreaterEqual(len(adapter.edits), 2)
+        latest_edit = adapter.edits[-1][2]
+        self.assertIn("Planner", latest_edit)
+        self.assertIn("Evidence", latest_edit)
+        self.assertIn("Analyst", latest_edit)
+        self.assertIn("Risk Reviewer", latest_edit)
+        self.assertIn("verified_market_snapshot", adapter.edits[-2][2])
+        self.assertIn("market_skill_catalog", latest_edit)
 
     async def test_result_card_structures_markdown_body(self):
         card = _result_card(

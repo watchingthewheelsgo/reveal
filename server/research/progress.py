@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import dataclass, field
 from time import monotonic
 
 from loguru import logger
@@ -17,6 +18,100 @@ from server.bot.feishu_markdown import (
 
 ProgressCallback = Callable[[str, str], Awaitable[None]]
 HEARTBEAT_INTERVAL_SECONDS = 30.0
+
+
+@dataclass
+class ResearchStage:
+    key: str
+    label: str
+    description: str
+    status: str = "pending"
+    detail: str = ""
+
+
+@dataclass
+class ResearchStageTracker:
+    """User-visible research workflow stages inspired by TradingAgents."""
+
+    stages: list[ResearchStage] = field(
+        default_factory=lambda: [
+            ResearchStage("planner", "Planner", "确定问题、时间窗口和证据需求", "active"),
+            ResearchStage("evidence", "Evidence", "收集行情、新闻、社交和持仓证据"),
+            ResearchStage("analyst", "Analyst", "分析事件、技术面、情绪和影响路径"),
+            ResearchStage("risk", "Risk Reviewer", "寻找反证、缺失数据和过期风险"),
+            ResearchStage("synthesizer", "Synthesizer", "压缩成结论、证伪条件和下一步"),
+        ]
+    )
+    current_detail: str = ""
+
+    def record_tool_use(self, detail: str, step_count: int) -> None:
+        self.current_detail = detail.strip()
+        self._set("planner", "complete", "已进入研究 workflow")
+        self._set("evidence", "active", _compact_stage_detail(detail))
+        if step_count >= 2:
+            self._set("analyst", "active", "正在基于已获取证据分析")
+        if _detail_suggests_analysis_lens(detail):
+            self._set("analyst", "active", "正在选择分析视角")
+
+    def heartbeat(self, step_count: int) -> None:
+        if step_count == 0:
+            self._set("planner", "active", "正在准备研究计划")
+            return
+        self._set("planner", "complete", "已进入研究 workflow")
+        self._set("evidence", "active", f"已观察到 {step_count} 个工具步骤")
+        if step_count >= 2:
+            self._set("analyst", "active", "正在整合证据")
+
+    def complete(self) -> None:
+        for stage in self.stages:
+            if stage.status != "complete":
+                stage.status = "complete"
+        self._set("risk", "complete", "已要求最终答案列出反证和缺失数据")
+        self._set("synthesizer", "complete", "研究结果已生成")
+
+    def fail(self, reason: str) -> None:
+        active = next((stage for stage in self.stages if stage.status == "active"), None)
+        if active:
+            active.status = "error"
+            active.detail = _compact_stage_detail(reason)
+
+    def status_markdown(
+        self,
+        *,
+        elapsed_seconds: float,
+        step_count: int,
+        done: bool = False,
+    ) -> str:
+        title = "研究完成" if done else "研究中"
+        lines = [
+            f"**{title}**",
+            f"耗时: {elapsed_seconds:.0f}s · 工具步骤: {step_count}",
+            "",
+            "**研究流程**",
+        ]
+        for stage in self.stages:
+            lines.append(_stage_line(stage))
+        if self.current_detail and not done:
+            lines.extend(["", f"当前动作: {self.current_detail}"])
+        return "\n".join(lines)
+
+    def result_note(self) -> str:
+        completed = sum(1 for stage in self.stages if stage.status == "complete")
+        return f"研究流程 {completed}/{len(self.stages)} 阶段完成"
+
+    def result_markdown(self) -> str:
+        lines = ["**研究流程**"]
+        for stage in self.stages:
+            lines.append(_stage_line(stage))
+        return "\n".join(lines)
+
+    def _set(self, key: str, status: str, detail: str = "") -> None:
+        for stage in self.stages:
+            if stage.key == key:
+                stage.status = status
+                if detail:
+                    stage.detail = detail
+                return
 
 
 class CardBatchDeliveryError(RuntimeError):
@@ -43,9 +138,10 @@ class ResearchProgressReporter:
         self.step_count = 0
         self._started_at = monotonic()
         self._heartbeat_task: asyncio.Task | None = None
+        self._stages = ResearchStageTracker()
 
     async def start(self, title: str) -> None:
-        text = f"🔎 {title}"
+        text = self._status_text(title=title)
         logger.info(
             "Research progress start: chat_id={} reply_to={} title={}",
             self.chat_id,
@@ -70,18 +166,20 @@ class ResearchProgressReporter:
     async def on_progress(self, event_type: str, detail: str) -> None:
         if event_type == "tool_use":
             self.step_count += 1
+            self._stages.record_tool_use(detail, self.step_count)
             logger.info(
                 "Research tool use: chat_id={} step={} detail={}",
                 self.chat_id,
                 self.step_count,
                 detail,
             )
-            status = f"🔎 研究中 (步骤 {self.step_count})...\n{detail}"
+            status = self._status_text()
             await self._publish_status(status)
 
     async def finish(self, result_text: str) -> str | None:
         await self._stop_heartbeat()
         elapsed = monotonic() - self._started_at
+        self._stages.complete()
         logger.info(
             "Research progress finish: chat_id={} steps={} elapsed={:.1f}s",
             self.chat_id,
@@ -89,7 +187,7 @@ class ResearchProgressReporter:
             elapsed,
         )
         if self.status_message_id and getattr(self.adapter, "supports_message_edit", True):
-            await self._publish_status(f"✅ 研究完成 ({self.step_count} 步)")
+            await self._publish_status(self._status_text(done=True))
         anchor_message_id = self.reply_to_message_id or self.status_message_id
         if anchor_message_id:
             try:
@@ -115,6 +213,7 @@ class ResearchProgressReporter:
     async def error(self, error_text: str) -> None:
         await self._stop_heartbeat()
         elapsed = monotonic() - self._started_at
+        self._stages.fail(error_text)
         logger.info(
             "Research progress error: chat_id={} steps={} error={}",
             self.chat_id,
@@ -122,7 +221,7 @@ class ResearchProgressReporter:
             error_text,
         )
         if self.status_message_id:
-            await self._publish_status(f"❌ {error_text}")
+            await self._publish_status(f"❌ {_error_text(error_text)}")
         error_card = _error_card(error_text, self.step_count, elapsed)
         anchor_message_id = self.reply_to_message_id or self.status_message_id
         try:
@@ -144,7 +243,13 @@ class ResearchProgressReporter:
         elapsed_seconds: float,
         anchor_message_id: str | None,
     ) -> str | None:
-        cards = _result_cards(result_text, self.step_count, elapsed_seconds)
+        cards = _result_cards(
+            result_text,
+            self.step_count,
+            elapsed_seconds,
+            stage_note=self._stages.result_note(),
+            stage_markdown=self._stages.result_markdown(),
+        )
         try:
             return await self._send_result_cards(cards, anchor_message_id)
         except CardBatchDeliveryError as exc:
@@ -161,6 +266,8 @@ class ResearchProgressReporter:
                 remaining_text,
                 self.step_count,
                 elapsed_seconds,
+                stage_note=self._stages.result_note(),
+                stage_markdown=self._stages.result_markdown(),
                 max_tables_per_card=SAFE_TABLES_PER_CARD,
             )
             return await self._send_result_cards(safe_cards, anchor_message_id)
@@ -214,15 +321,14 @@ class ResearchProgressReporter:
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
             elapsed = int(monotonic() - self._started_at)
+            self._stages.heartbeat(self.step_count)
             logger.info(
                 "Research progress heartbeat: chat_id={} steps={} elapsed={}s",
                 self.chat_id,
                 self.step_count,
                 elapsed,
             )
-            await self._publish_status(
-                f"🔎 仍在研究中... 已运行 {elapsed}s，已观察到 {self.step_count} 个工具步骤。"
-            )
+            await self._publish_status(self._status_text(elapsed_seconds=elapsed))
 
     async def _stop_heartbeat(self) -> None:
         if not self._heartbeat_task:
@@ -231,6 +337,25 @@ class ResearchProgressReporter:
         with suppress(asyncio.CancelledError):
             await self._heartbeat_task
         self._heartbeat_task = None
+
+    def _status_text(
+        self,
+        *,
+        title: str = "",
+        elapsed_seconds: float | None = None,
+        done: bool = False,
+    ) -> str:
+        elapsed = monotonic() - self._started_at if elapsed_seconds is None else elapsed_seconds
+        text = self._stages.status_markdown(
+            elapsed_seconds=elapsed,
+            step_count=self.step_count,
+            done=done,
+        )
+        if title:
+            return f"🔎 {title}\n\n{text}"
+        if done:
+            return f"✅ {text}"
+        return f"🔎 {text}"
 
 
 def _status_card(text: str) -> dict:
@@ -266,6 +391,8 @@ def _result_card(result_text: str, step_count: int, elapsed_seconds: float) -> d
         elapsed_seconds,
         part_index=1,
         total_parts=1,
+        stage_note="",
+        stage_markdown="",
     )
 
 
@@ -275,6 +402,8 @@ def _result_cards(
     elapsed_seconds: float,
     *,
     max_tables_per_card: int | None = None,
+    stage_note: str = "",
+    stage_markdown: str = "",
 ) -> list[dict]:
     parts = split_markdown_for_cards(
         result_text,
@@ -288,6 +417,8 @@ def _result_cards(
             elapsed_seconds,
             part_index=index + 1,
             total_parts=total_parts,
+            stage_note=stage_note,
+            stage_markdown=stage_markdown if index == 0 else "",
         )
         for index, part in enumerate(parts)
     ]
@@ -300,10 +431,14 @@ def _result_card_part(
     *,
     part_index: int,
     total_parts: int,
+    stage_note: str = "",
+    stage_markdown: str = "",
 ) -> dict:
     part_label = f" · 第 {part_index}/{total_parts} 部分" if total_parts > 1 else ""
+    stage_label = f" · {stage_note}" if stage_note else ""
     metadata = (
-        f"{step_count} 个工具步骤 · {elapsed_seconds:.1f}s{part_label} · 继续回复本话题即可追问"
+        f"{step_count} 个工具步骤 · {elapsed_seconds:.1f}s{part_label}{stage_label} "
+        "· 继续回复本话题即可追问"
     )
     title = "Reveal · 研究结果"
     elements: list[dict] = [
@@ -316,8 +451,10 @@ def _result_card_part(
                 }
             ],
         },
-        {"tag": "hr"},
     ]
+    if stage_markdown:
+        elements.extend([{"tag": "hr"}, *markdown_to_card_elements(stage_markdown)])
+    elements.append({"tag": "hr"})
     body_elements = _result_body_elements(result_text)
     for index, element in enumerate(body_elements):
         if index:
@@ -326,6 +463,7 @@ def _result_card_part(
     return {
         "title": title,
         "sections": [result_text],
+        "footer": metadata,
         "config": {"wide_screen_mode": True},
         "header": {
             "template": "green",
@@ -364,6 +502,32 @@ def _error_text(
     if step_count is not None and elapsed_seconds is not None:
         lines.extend(["", f"工具步骤: {step_count}", f"耗时: {elapsed_seconds:.1f}s"])
     return "\n".join(lines)
+
+
+def _status_icon(status: str) -> str:
+    return {
+        "pending": "○",
+        "active": "●",
+        "complete": "✓",
+        "error": "!",
+    }.get(status, "○")
+
+
+def _stage_line(stage: ResearchStage) -> str:
+    detail = f" · {stage.detail}" if stage.detail else ""
+    return f"- {_status_icon(stage.status)} {stage.label}: {stage.description}{detail}"
+
+
+def _detail_suggests_analysis_lens(detail: str) -> bool:
+    normalized = detail.lower()
+    return "market_skill" in normalized or "skill" in normalized or "分析视角" in normalized
+
+
+def _compact_stage_detail(text: str, limit: int = 80) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "..."
 
 
 async def _send_plain_text(adapter: BotAdapter, chat_id: str, text: str) -> None:
