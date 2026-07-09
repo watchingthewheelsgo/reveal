@@ -185,7 +185,6 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.disabled_capabilities, [])
         self.assertEqual(settings.technical_watch_analysis_time, "16:45")
         self.assertFalse(settings.market_data_allow_yfinance_fallback)
-        self.assertTrue(settings.technical_watch_allow_yfinance_fallback)
 
     def test_invalid_schedule_time_fails_fast(self):
         with patch.dict(os.environ, {"DAILY_BRIEFING_TIME": "8am"}, clear=False):

@@ -443,10 +443,10 @@ async def _quote_call(method: str, *args: Any) -> Any:
             "Python package 'longbridge' or compatible 'longport' is not installed"
         ) from exc
 
-    config = await _sdk_config()
+    config = await _await_sdk_with_timeout(_sdk_config(), f"Longbridge SDK config for {method}")
     context = async_quote_context.create(config)
     func = getattr(context, method)
-    return await func(*args)
+    return await _await_sdk_with_timeout(func(*args), f"Longbridge quote.{method}")
 
 
 async def _content_call(method: str, *args: Any) -> Any:
@@ -457,10 +457,10 @@ async def _content_call(method: str, *args: Any) -> Any:
             "Python package 'longbridge' or compatible 'longport' is not installed"
         ) from exc
 
-    config = await _sdk_config()
+    config = await _await_sdk_with_timeout(_sdk_config(), f"Longbridge SDK config for {method}")
     context = async_content_context.create(config)
     func = getattr(context, method)
-    return await func(*args)
+    return await _await_sdk_with_timeout(func(*args), f"Longbridge content.{method}")
 
 
 async def _market_call(method: str, *args: Any) -> Any:
@@ -471,14 +471,25 @@ async def _market_call(method: str, *args: Any) -> Any:
             "Python package 'longbridge' or compatible 'longport' is not installed"
         ) from exc
 
-    config = await _sdk_config()
+    config = await _await_sdk_with_timeout(_sdk_config(), f"Longbridge SDK config for {method}")
 
     def _call() -> Any:
         context = market_context(config)
         func = getattr(context, method)
         return func(*args)
 
-    return await asyncio.to_thread(_call)
+    return await _await_sdk_with_timeout(
+        asyncio.to_thread(_call),
+        f"Longbridge market.{method}",
+    )
+
+
+async def _await_sdk_with_timeout(awaitable: Any, label: str) -> Any:
+    timeout_seconds = max(0.01, float(get_settings().longbridge_sdk_timeout_seconds))
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout_seconds)
+    except TimeoutError as exc:
+        raise TimeoutError(f"{label} timed out after {timeout_seconds:g}s") from exc
 
 
 async def _sdk_config() -> Any:

@@ -3,6 +3,7 @@
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 
 from loguru import logger
@@ -98,7 +99,13 @@ async def fetch_stock_data(
                 "Finnhub stock data unavailable for {}, falling back to yfinance",
                 ticker,
             )
-            fallback = await asyncio.to_thread(_fetch_stock_data_sync, ticker, period)
+            fallback = await _to_thread_with_timeout(
+                _fetch_stock_data_sync,
+                ticker,
+                period,
+                timeout_seconds=settings.market_data_yfinance_timeout_seconds,
+                label=f"yfinance stock data {ticker}",
+            )
             if fallback:
                 return _merge_stock_data(data, fallback) if data else fallback
             return data
@@ -113,7 +120,44 @@ async def fetch_stock_data(
     nasdaq_data = await _fetch_stock_data_nasdaq(ticker, period)
     if nasdaq_data:
         return nasdaq_data
-    return await asyncio.to_thread(_fetch_stock_data_sync, ticker, period)
+    return await _to_thread_with_timeout(
+        _fetch_stock_data_sync,
+        ticker,
+        period,
+        timeout_seconds=settings.market_data_yfinance_timeout_seconds,
+        label=f"yfinance stock data {ticker}",
+    )
+
+
+async def fetch_technical_stock_data(
+    ticker: str,
+    period: str = "1y",
+) -> dict:
+    """Fetch OHLCV for technical watch reports with Longbridge as the source of truth."""
+    settings = get_settings()
+    if not settings.longbridge_enabled or not settings.longbridge_oauth_token_path:
+        raise RuntimeError(_longbridge_unavailable_note(settings))
+    if not Path(str(settings.longbridge_oauth_token_path)).expanduser().exists():
+        raise RuntimeError(_longbridge_unavailable_note(settings))
+
+    longbridge_data = await _fetch_stock_data_longbridge(ticker, period)
+    if longbridge_data and _has_usable_history(longbridge_data):
+        return longbridge_data
+
+    if longbridge_data:
+        raise RuntimeError("Longbridge K 线数据不足，无法生成完整技术指标。")
+    raise RuntimeError(_longbridge_unavailable_note(settings))
+
+
+def _longbridge_unavailable_note(settings: Any) -> str:
+    if not settings.longbridge_enabled:
+        return "Longbridge K 线未启用：LONGBRIDGE_ENABLED=false。"
+    token_path = str(settings.longbridge_oauth_token_path or "").strip()
+    if not token_path:
+        return "Longbridge K 线未配置：LONGBRIDGE_OAUTH_TOKEN_PATH 为空。"
+    if not Path(token_path).expanduser().exists():
+        return f"Longbridge K 线 token 文件不存在：{token_path}。"
+    return "Longbridge K 线不可用：token、权限、网络或 SDK 超时；未使用非 Longbridge K 线。"
 
 
 async def _fetch_stock_data_finnhub(ticker: str, period: str = "6mo") -> dict | None:
@@ -263,6 +307,22 @@ def _fetch_stock_data_sync(ticker: str, period: str = "6mo") -> dict | None:
         }
     except Exception:
         logger.exception("yfinance stock data fetch failed for {}", ticker)
+        return None
+
+
+async def _to_thread_with_timeout(
+    func,
+    *args: Any,
+    timeout_seconds: float,
+    label: str,
+) -> Any:
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(func, *args),
+            timeout=max(0.01, float(timeout_seconds)),
+        )
+    except TimeoutError:
+        logger.warning("{} timed out after {}s", label, timeout_seconds)
         return None
 
 
@@ -525,7 +585,12 @@ async def fetch_spy_return(start_date: str) -> float | None:
             return result
     if not settings.market_data_allow_yfinance_fallback:
         return None
-    return await asyncio.to_thread(_fetch_spy_return_sync, start_date)
+    return await _to_thread_with_timeout(
+        _fetch_spy_return_sync,
+        start_date,
+        timeout_seconds=settings.market_data_yfinance_timeout_seconds,
+        label="yfinance SPY return",
+    )
 
 
 async def _fetch_return_finnhub(ticker: str, start_date: str) -> float | None:
@@ -579,7 +644,12 @@ async def get_current_price(ticker: str) -> float | None:
         return float(quote["price"])
     if not get_settings().market_data_allow_yfinance_fallback:
         return None
-    return await asyncio.to_thread(_get_current_price_sync, ticker)
+    return await _to_thread_with_timeout(
+        _get_current_price_sync,
+        ticker,
+        timeout_seconds=get_settings().market_data_yfinance_timeout_seconds,
+        label=f"yfinance current price {ticker}",
+    )
 
 
 def _get_current_price_sync(ticker: str) -> float | None:

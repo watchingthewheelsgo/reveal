@@ -15,6 +15,9 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
         self.original_longbridge_oauth_token_path = (
             settings_module.global_settings.longbridge_oauth_token_path
         )
+        self.original_longbridge_sdk_timeout = (
+            settings_module.global_settings.longbridge_sdk_timeout_seconds
+        )
         settings_module.global_settings.finnhub_api_key = "finnhub-key"
         settings_module.global_settings.market_data_allow_yfinance_fallback = False
 
@@ -26,6 +29,9 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
         settings_module.global_settings.longbridge_enabled = self.original_longbridge_enabled
         settings_module.global_settings.longbridge_oauth_token_path = (
             self.original_longbridge_oauth_token_path
+        )
+        settings_module.global_settings.longbridge_sdk_timeout_seconds = (
+            self.original_longbridge_sdk_timeout
         )
 
     async def test_fetch_stock_data_uses_finnhub_when_configured(self):
@@ -200,3 +206,18 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["source"], "longbridge")
         self.assertEqual(len(result["history"]), len(rows))
         self.assertIsNotNone(result["sma_20"])
+
+    async def test_fetch_technical_stock_data_uses_only_longbridge_kline(self):
+        settings_module.global_settings.longbridge_enabled = True
+        settings_module.global_settings.longbridge_oauth_token_path = "/tmp/reveal-oauth.json"
+
+        with (
+            patch("server.stock.data._fetch_stock_data_longbridge", return_value=None),
+            patch("server.stock.data._fetch_stock_data_nasdaq") as nasdaq_fetch,
+            patch("server.stock.data._fetch_stock_data_sync") as yfinance_fetch,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Longbridge K"):
+                await stock_data.fetch_technical_stock_data("SIVE")
+
+        nasdaq_fetch.assert_not_called()
+        yfinance_fetch.assert_not_called()

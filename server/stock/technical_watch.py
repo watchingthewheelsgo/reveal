@@ -16,7 +16,7 @@ from sqlalchemy import select
 from config.settings import get_settings
 from server.db.engine import get_session_factory
 from server.db.models import TechnicalWatch
-from server.stock.data import fetch_news, fetch_stock_data
+from server.stock.data import fetch_news, fetch_technical_stock_data
 from server.stock.watchlist import normalize_platform, normalize_ticker, platform_for_adapter
 
 MARKET_TIMEZONE = ZoneInfo("America/New_York")
@@ -131,17 +131,43 @@ async def get_technical_watch_report_payload(
 
     unique_tickers = sorted({normalize_ticker(ticker) for ticker in tickers})
     reports: list[dict[str, Any]] = []
+    timeout_seconds = max(0.01, float(get_settings().technical_watch_ticker_timeout_seconds))
     for ticker in unique_tickers:
         try:
-            reports.append(await build_technical_analysis_payload(ticker))
+            reports.append(
+                await asyncio.wait_for(
+                    build_technical_analysis_payload(ticker),
+                    timeout=timeout_seconds,
+                )
+            )
+        except TimeoutError:
+            logger.warning(
+                "Technical watch report timed out for {} after {}s",
+                ticker,
+                timeout_seconds,
+            )
+            reports.append(
+                {
+                    "ticker": ticker,
+                    "status": "timeout",
+                    "watch_points": [
+                        f"Longbridge K 线获取超过 {timeout_seconds:g} 秒，技术分析未生成。"
+                    ],
+                    "news": [],
+                    "data_notes": ["技术分析 K 线必须来自 Longbridge；本次 Longbridge 响应超时。"],
+                }
+            )
         except Exception:
-            logger.exception("Technical watch report failed for {}", ticker)
+            logger.exception("Longbridge technical watch report failed for {}", ticker)
             reports.append(
                 {
                     "ticker": ticker,
                     "status": "error",
-                    "watch_points": ["技术分析生成失败，请稍后重试。"],
+                    "watch_points": ["Longbridge K 线获取失败，技术分析未生成。"],
                     "news": [],
+                    "data_notes": [
+                        "技术分析 K 线必须来自 Longbridge；请检查 token、权限、网络或 SDK。"
+                    ],
                 }
             )
 
@@ -163,22 +189,8 @@ async def get_technical_watch_report_payload(
 async def build_technical_analysis_payload(ticker: str) -> dict[str, Any]:
     """Build one ticker's after-close technical analysis with company-day news."""
     normalized = normalize_ticker(ticker)
-    data = await fetch_stock_data(
-        normalized,
-        period="1y",
-        allow_yfinance_fallback=get_settings().technical_watch_allow_yfinance_fallback,
-        require_history=True,
-    )
+    data = await fetch_technical_stock_data(normalized, period="1y")
     news = _market_day_news(await fetch_news(normalized, limit=10))
-
-    if not data:
-        return {
-            "ticker": normalized,
-            "status": "no_data",
-            "news": news,
-            "watch_points": ["行情数据不可用，无法生成技术分析。"],
-            "data_notes": [_order_flow_note()],
-        }
 
     history = _normalize_history(data.get("history"))
     closes = [row["close"] for row in history if row["close"] > 0]
@@ -2299,18 +2311,17 @@ def _order_flow_note() -> str:
     return "未接入逐笔成交、Level 2 或大单资金流数据；大单/机构动向仅能从量价行为推断。"
 
 
-def _data_notes(data: dict[str, Any], order_flow: dict[str, Any] | None = None) -> list[str]:
+def _data_notes(
+    data: dict[str, Any],
+    order_flow: dict[str, Any] | None = None,
+) -> list[str]:
+    notes: list[str] = []
     if isinstance(order_flow, dict) and order_flow.get("available"):
-        notes = [
+        notes.append(
             "已接入 Longbridge 资金流、逐笔成交、盘口和做空成交；机构身份仍需持仓披露或公告验证。"
-        ]
+        )
     else:
-        notes = [_order_flow_note()]
-    history_source = str(data.get("history_source") or "")
-    if history_source == "yfinance":
-        notes.append("Finnhub K 线不可用或权限不足；本报告用 yfinance 历史 K 线补全技术指标。")
-    elif history_source == "nasdaq":
-        notes.append("Finnhub K 线不可用或权限不足；本报告用 Nasdaq 历史 K 线补全技术指标。")
+        notes.append(_order_flow_note())
     return notes
 
 

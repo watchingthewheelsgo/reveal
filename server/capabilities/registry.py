@@ -271,7 +271,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         description=(
             "维护当前会话的技术分析关注列表；每天盘后按关注股票生成 OHLCV 量价、"
             "均线、七指标投票、K线形态、海龟突破、支撑/阻力、Longbridge 资金/盘口"
-            "和公司当日新闻报告。"
+            "和公司当日新闻报告；技术分析 K 线必须来自 Longbridge。"
         ),
         slash_commands=("ta",),
         natural_examples=(
@@ -290,8 +290,6 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
             "database.app",
             "market.finnhub",
             "market.longbridge",
-            "market.nasdaq",
-            "market.yfinance",
             "scheduler.apscheduler",
             "mcp.reveal",
         ),
@@ -299,7 +297,8 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         side_effects="add/remove 会更新当前会话的盘后技术分析关注列表；后台每天盘后推送报告。",
         notes=(
             "已接入 Longbridge 逐笔成交、资金流、Level 2 盘口和做空成交时会展示大单/"
-            "盘口线索；机构身份仍需持仓披露或公告验证。"
+            "盘口线索；K 线不可用时直接报错，不使用 Nasdaq/yfinance 代替；"
+            "机构身份仍需持仓披露或公告验证。"
         ),
     ),
     CapabilitySpec(

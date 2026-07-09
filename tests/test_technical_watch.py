@@ -57,10 +57,9 @@ class DummyFeishuAdapter:
 class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
-        self.original_technical_watch_allow_yfinance = (
-            settings_module.global_settings.technical_watch_allow_yfinance_fallback
+        self.original_technical_watch_ticker_timeout = (
+            settings_module.global_settings.technical_watch_ticker_timeout_seconds
         )
-        settings_module.global_settings.technical_watch_allow_yfinance_fallback = True
         db_path = Path(self.tmpdir.name) / "reveal-test.db"
         await db_engine.close_db()
         db_engine.global_settings.database_url = f"sqlite+aiosqlite:///{db_path}"
@@ -69,8 +68,8 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await db_engine.close_db()
-        settings_module.global_settings.technical_watch_allow_yfinance_fallback = (
-            self.original_technical_watch_allow_yfinance
+        settings_module.global_settings.technical_watch_ticker_timeout_seconds = (
+            self.original_technical_watch_ticker_timeout
         )
         self.tmpdir.cleanup()
 
@@ -91,7 +90,7 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_report_contains_technical_levels_news_and_data_note(self):
         with (
             patch(
-                "server.stock.technical_watch.fetch_stock_data",
+                "server.stock.technical_watch.fetch_technical_stock_data",
                 new=AsyncMock(return_value=_stock_data("NVDA")),
             ) as stock_fetch,
             patch(
@@ -104,8 +103,6 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         stock_fetch.assert_awaited_once_with(
             "NVDA",
             period="1y",
-            allow_yfinance_fallback=True,
-            require_history=True,
         )
         self.assertEqual(report["status"], "ok")
         self.assertEqual(report["ticker"], "NVDA")
@@ -126,7 +123,7 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_report_includes_longbridge_order_flow_when_available(self):
         with (
             patch(
-                "server.stock.technical_watch.fetch_stock_data",
+                "server.stock.technical_watch.fetch_technical_stock_data",
                 new=AsyncMock(return_value=_stock_data("RKLB", source="longbridge")),
             ),
             patch("server.stock.technical_watch.fetch_news", new=AsyncMock(return_value=[])),
@@ -155,7 +152,7 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         adapter = DummyFeishuAdapter()
         with (
             patch(
-                "server.stock.technical_watch.fetch_stock_data",
+                "server.stock.technical_watch.fetch_technical_stock_data",
                 new=AsyncMock(return_value=_stock_data("RKLB", source="longbridge")),
             ),
             patch("server.stock.technical_watch.fetch_news", new=AsyncMock(return_value=[])),
@@ -187,7 +184,7 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         adapter = DummyAdapter()
         with (
             patch(
-                "server.stock.technical_watch.fetch_stock_data",
+                "server.stock.technical_watch.fetch_technical_stock_data",
                 new=AsyncMock(side_effect=lambda ticker, **_: _stock_data(ticker)),
             ),
             patch(
@@ -216,6 +213,39 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(item.report_text for item in reports))
         self.assertTrue(all(item.payload for item in reports))
         self.assertTrue(any(item.volume_state == "放量" for item in reports))
+
+    async def test_report_payload_times_out_slow_ticker(self):
+        async def _slow_build(_ticker: str):
+            import asyncio
+
+            await asyncio.sleep(1)
+            return _stock_data("RKLB")
+
+        settings_module.global_settings.technical_watch_ticker_timeout_seconds = 0.01
+        await add_technical_watch("RKLB", "chat-1", platform="telegram")
+
+        with patch(
+            "server.stock.technical_watch.build_technical_analysis_payload",
+            new=AsyncMock(side_effect=_slow_build),
+        ):
+            payload = await get_technical_watch_report_payload("chat-1", platform="telegram")
+
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["items"][0]["status"], "timeout")
+        self.assertIn("超时", payload["items"][0]["data_notes"][0])
+
+    async def test_report_errors_when_longbridge_kline_fails(self):
+        await add_technical_watch("RKLB", "chat-1", platform="telegram")
+
+        with patch(
+            "server.stock.technical_watch.fetch_technical_stock_data",
+            new=AsyncMock(side_effect=RuntimeError("Longbridge K 线 token 文件不存在")),
+        ):
+            payload = await get_technical_watch_report_payload("chat-1", platform="telegram")
+
+        self.assertEqual(payload["items"][0]["status"], "error")
+        self.assertIn("Longbridge K 线获取失败", payload["items"][0]["watch_points"][0])
+        self.assertIn("Longbridge", payload["items"][0]["data_notes"][0])
 
 
 def _stock_data(ticker: str, source: str = "finnhub") -> dict:

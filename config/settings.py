@@ -86,8 +86,8 @@ class Settings(BaseSettings):
     market_data_allow_yfinance_fallback: bool = Field(
         default=False, alias="MARKET_DATA_ALLOW_YFINANCE_FALLBACK"
     )
-    technical_watch_allow_yfinance_fallback: bool = Field(
-        default=True, alias="TECHNICAL_WATCH_ALLOW_YFINANCE_FALLBACK"
+    technical_watch_ticker_timeout_seconds: float = Field(
+        default=90.0, alias="TECHNICAL_WATCH_TICKER_TIMEOUT_SECONDS"
     )
     technical_watch_chart_benchmarks: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
@@ -102,6 +102,12 @@ class Settings(BaseSettings):
     market_data_cache_ttl_seconds: int = Field(default=86400, alias="MARKET_DATA_CACHE_TTL_SECONDS")
     market_data_intraday_cache_ttl_seconds: int = Field(
         default=900, alias="MARKET_DATA_INTRADAY_CACHE_TTL_SECONDS"
+    )
+    market_data_yfinance_timeout_seconds: float = Field(
+        default=20.0, alias="MARKET_DATA_YFINANCE_TIMEOUT_SECONDS"
+    )
+    longbridge_sdk_timeout_seconds: float = Field(
+        default=15.0, alias="LONGBRIDGE_SDK_TIMEOUT_SECONDS"
     )
 
     def is_finnhub_configured(self) -> bool:
