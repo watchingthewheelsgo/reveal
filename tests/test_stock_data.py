@@ -221,3 +221,17 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
 
         nasdaq_fetch.assert_not_called()
         yfinance_fetch.assert_not_called()
+
+    async def test_fetch_technical_stock_data_reports_longbridge_failure_detail(self):
+        settings_module.global_settings.longbridge_enabled = True
+        settings_module.global_settings.longbridge_oauth_token_path = __file__
+
+        with patch(
+            "server.stock.data._fetch_stock_data_longbridge",
+            side_effect=RuntimeError("Longbridge quote.candlesticks timed out after 15s"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Longbridge quote\\.candlesticks timed out after 15s",
+            ):
+                await stock_data.fetch_technical_stock_data("SIVE")

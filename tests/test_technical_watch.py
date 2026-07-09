@@ -110,12 +110,24 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["volume"]["state"], "放量")
         self.assertTrue(report["levels"]["nearest_support"])
         self.assertTrue(report["levels"]["nearest_resistance"])
+        self.assertEqual(report["methodology"]["skill"], "longbridge-technical")
+        self.assertIn("technical.md", report["methodology"]["references"][0])
+        self.assertIn("smc", report)
+        self.assertTrue(report["smc"]["available"])
+        self.assertTrue(report["trend"]["available"])
+        self.assertIn("技术结论", report["interpretation"]["verdict"])
+        self.assertTrue(report["interpretation"]["highlights"])
         self.assertIn("Nvidia ships new GPU platform", report["news"][0]["headline"])
         self.assertTrue(any("未接入逐笔" in note for note in report["data_notes"]))
 
         text = format_technical_watch_report({"items": [report]})
+        self.assertIn("Longbridge Skill longbridge-technical", text)
+        self.assertIn("技术结论", text)
+        self.assertIn("重点解读", text)
+        self.assertIn("趋势:", text)
         self.assertIn("MACD", text)
         self.assertIn("支撑/阻力", text)
+        self.assertIn("SMC结构", text)
         self.assertIn("盘中公司新闻", text)
         self.assertIn("关注建议", text)
         self.assertIn("未接入逐笔", text)
@@ -130,6 +142,10 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
             patch(
                 "server.stock.technical_watch._fetch_order_flow_snapshot",
                 new=AsyncMock(return_value=_order_flow()),
+            ),
+            patch(
+                "server.stock.technical_watch._fetch_intraday_snapshot",
+                new=AsyncMock(return_value={}),
             ),
             patch(
                 "server.stock.technical_watch._comparison_chart_snapshot",
@@ -159,6 +175,10 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
             patch(
                 "server.stock.technical_watch._fetch_order_flow_snapshot",
                 new=AsyncMock(return_value=_order_flow()),
+            ),
+            patch(
+                "server.stock.technical_watch._fetch_intraday_snapshot",
+                new=AsyncMock(return_value={}),
             ),
             patch(
                 "server.stock.technical_watch._comparison_chart_snapshot",
@@ -246,6 +266,8 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["items"][0]["status"], "error")
         self.assertIn("Longbridge K 线获取失败", payload["items"][0]["watch_points"][0])
         self.assertIn("Longbridge", payload["items"][0]["data_notes"][0])
+        self.assertIn("token 文件不存在", payload["items"][0]["data_notes"][0])
+        self.assertIn("token 文件不存在", payload["items"][0]["watch_points"][0])
 
 
 def _stock_data(ticker: str, source: str = "finnhub") -> dict:

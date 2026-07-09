@@ -4,7 +4,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from config import settings as settings_module
-from server.mcp import market_skill_catalog
+from server.mcp import longbridge_query, market_skill_catalog
 from server.research.sdk_mcp import _build_tools
 
 
@@ -35,6 +35,7 @@ class SdkMcpAdapterTest(unittest.TestCase):
         self.assertIn("stock_watch_add", tools)
         self.assertIn("technical_watch_add", tools)
         self.assertIn("technical_watch_report", tools)
+        self.assertIn("longbridge_query", tools)
         self.assertIn("market_skill_catalog", tools)
         self.assertIn("scheduled_task_create", tools)
         self.assertIn("scheduled_task_list", tools)
@@ -55,6 +56,7 @@ class SdkMcpAdapterTest(unittest.TestCase):
         technical_watch_report_schema = cast(
             dict[str, Any], tools["technical_watch_report"].input_schema
         )
+        longbridge_query_schema = cast(dict[str, Any], tools["longbridge_query"].input_schema)
         holding_add_schema = cast(dict[str, Any], tools["portfolio_holding_add"].input_schema)
         market_movers_check_schema = cast(dict[str, Any], tools["market_movers_check"].input_schema)
         opportunity_schema = cast(dict[str, Any], tools["opportunity_brief"].input_schema)
@@ -75,6 +77,7 @@ class SdkMcpAdapterTest(unittest.TestCase):
         self.assertEqual(technical_watch_add_schema["required"], ["ticker", "chat_id"])
         self.assertEqual(technical_watch_add_schema["properties"]["platform"]["default"], "auto")
         self.assertEqual(technical_watch_report_schema["properties"]["chat_id"]["default"], "")
+        self.assertEqual(longbridge_query_schema["required"], ["args"])
         self.assertEqual(holding_add_schema["required"], ["ticker"])
         self.assertEqual(holding_add_schema["properties"]["note"]["default"], "")
         self.assertEqual(market_movers_check_schema["properties"]["count"]["default"], 50)
@@ -101,6 +104,18 @@ class MarketSkillCatalogMcpTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("skills", payload)
         skill_ids = {skill["id"] for skill in payload["skills"]}
         self.assertIn("macro_policy", skill_ids)
+
+
+class LongbridgeQueryMcpTest(unittest.IsolatedAsyncioTestCase):
+    async def test_longbridge_query_uses_cli_helper(self):
+        with patch(
+            "server.stock.longbridge.run_longbridge_cli_json",
+            return_value=[{"symbol": "RKLB.US", "close": "83.61"}],
+        ) as query:
+            payload = json.loads(await longbridge_query("kline RKLB.US --period day --count 1"))
+
+        query.assert_awaited_once_with("kline RKLB.US --period day --count 1")
+        self.assertEqual(payload, [{"symbol": "RKLB.US", "close": "83.61"}])
 
 
 if __name__ == "__main__":

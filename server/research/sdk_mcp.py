@@ -41,6 +41,7 @@ def _build_tools() -> list[SdkMcpTool[Any]]:
         ("technical_watch_add", reveal_mcp.technical_watch_add),
         ("technical_watch_remove", reveal_mcp.technical_watch_remove),
         ("technical_watch_report", reveal_mcp.technical_watch_report),
+        ("longbridge_query", reveal_mcp.longbridge_query),
         ("market_movers_status", reveal_mcp.market_movers_status),
         ("market_movers_check", reveal_mcp.market_movers_check),
         ("market_movers_recent", reveal_mcp.market_movers_recent),

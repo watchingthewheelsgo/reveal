@@ -135,29 +135,50 @@ async def fetch_technical_stock_data(
 ) -> dict:
     """Fetch OHLCV for technical watch reports with Longbridge as the source of truth."""
     settings = get_settings()
-    if not settings.longbridge_enabled or not settings.longbridge_oauth_token_path:
+    if not settings.longbridge_enabled or not settings.is_longbridge_kline_configured():
         raise RuntimeError(_longbridge_unavailable_note(settings))
-    if not Path(str(settings.longbridge_oauth_token_path)).expanduser().exists():
+    token_path = str(settings.longbridge_oauth_token_path or "").strip()
+    if (
+        token_path
+        and not settings.is_longbridge_query_configured()
+        and not Path(token_path).expanduser().exists()
+    ):
         raise RuntimeError(_longbridge_unavailable_note(settings))
 
-    longbridge_data = await _fetch_stock_data_longbridge(ticker, period)
+    longbridge_data = await _fetch_stock_data_longbridge(ticker, period, raise_on_error=True)
     if longbridge_data and _has_usable_history(longbridge_data):
         return longbridge_data
 
     if longbridge_data:
         raise RuntimeError("Longbridge K 线数据不足，无法生成完整技术指标。")
-    raise RuntimeError(_longbridge_unavailable_note(settings))
+    raise RuntimeError("Longbridge K 线未返回可用历史数据；未使用非 Longbridge K 线。")
 
 
 def _longbridge_unavailable_note(settings: Any) -> str:
     if not settings.longbridge_enabled:
         return "Longbridge K 线未启用：LONGBRIDGE_ENABLED=false。"
+    if settings.is_longbridge_query_configured():
+        return (
+            "Longbridge K 线不可用：longbridge terminal/query 命令失败、未认证、"
+            "权限不足或网络超时；未使用非 Longbridge K 线。"
+        )
     token_path = str(settings.longbridge_oauth_token_path or "").strip()
     if not token_path:
-        return "Longbridge K 线未配置：LONGBRIDGE_OAUTH_TOKEN_PATH 为空。"
+        return (
+            "Longbridge K 线未配置：LONGBRIDGE_QUERY_ENABLED=false 且 "
+            "LONGBRIDGE_OAUTH_TOKEN_PATH 为空。"
+        )
     if not Path(token_path).expanduser().exists():
         return f"Longbridge K 线 token 文件不存在：{token_path}。"
     return "Longbridge K 线不可用：token、权限、网络或 SDK 超时；未使用非 Longbridge K 线。"
+
+
+def _exception_summary(exc: Exception, *, max_length: int = 240) -> str:
+    message = str(exc).strip() or exc.__class__.__name__
+    summary = f"{exc.__class__.__name__}: {message}"
+    if len(summary) <= max_length:
+        return summary
+    return summary[: max_length - 1].rstrip() + "…"
 
 
 async def _fetch_stock_data_finnhub(ticker: str, period: str = "6mo") -> dict | None:
@@ -326,7 +347,12 @@ async def _to_thread_with_timeout(
         return None
 
 
-async def _fetch_stock_data_longbridge(ticker: str, period: str = "6mo") -> dict | None:
+async def _fetch_stock_data_longbridge(
+    ticker: str,
+    period: str = "6mo",
+    *,
+    raise_on_error: bool = False,
+) -> dict | None:
     settings = get_settings()
     count = _period_candle_count(period)
     try:
@@ -337,8 +363,12 @@ async def _fetch_stock_data_longbridge(ticker: str, period: str = "6mo") -> dict
             ticker,
             market=settings.longbridge_movers_market,
         )
-    except Exception:
+    except Exception as exc:
         logger.debug("Longbridge symbol normalization unavailable for {}", ticker, exc_info=True)
+        if raise_on_error:
+            raise RuntimeError(
+                f"Longbridge symbol normalization failed for {ticker}: {_exception_summary(exc)}"
+            ) from exc
         return None
 
     required_rows = _required_history_rows(count)
@@ -362,6 +392,8 @@ async def _fetch_stock_data_longbridge(ticker: str, period: str = "6mo") -> dict
     if not settings.is_longbridge_kline_configured():
         if has_stale_history and stale_history:
             return _stock_data_from_history(ticker, stale_history, source="longbridge_db_stale")
+        if raise_on_error:
+            raise RuntimeError(_longbridge_unavailable_note(settings))
         return None
 
     try:
@@ -380,10 +412,15 @@ async def _fetch_stock_data_longbridge(ticker: str, period: str = "6mo") -> dict
             history = _merge_history_rows(stale_history, latest_history)[-count:]
             return _stock_data_from_history(ticker, history, source="longbridge_db")
         return _stock_data_from_history(ticker, latest_history, source="longbridge")
-    except Exception:
-        logger.debug("Longbridge stock history unavailable for {}", ticker, exc_info=True)
+    except Exception as exc:
+        if raise_on_error:
+            logger.warning("Longbridge stock history unavailable for {}: {}", ticker, exc)
+        else:
+            logger.debug("Longbridge stock history unavailable for {}", ticker, exc_info=True)
         if has_stale_history and stale_history:
             return _stock_data_from_history(ticker, stale_history, source="longbridge_db_stale")
+        if raise_on_error:
+            raise RuntimeError(f"Longbridge K 线请求失败：{_exception_summary(exc)}") from exc
         return None
 
 

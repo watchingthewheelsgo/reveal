@@ -236,11 +236,9 @@ def _technical_report_row(
     ticker = str(item.get("ticker") or "").strip().upper()
     if not ticker:
         return None
-    levels = item.get("levels") if isinstance(item.get("levels"), dict) else {}
-    indicator_votes = (
-        item.get("indicator_votes") if isinstance(item.get("indicator_votes"), dict) else {}
-    )
-    volume = item.get("volume") if isinstance(item.get("volume"), dict) else {}
+    levels = _dict_or_empty(item.get("levels"))
+    indicator_votes = _dict_or_empty(item.get("indicator_votes"))
+    volume = _dict_or_empty(item.get("volume"))
     return {
         "report_date": _report_date(item),
         "ticker": ticker,
@@ -262,7 +260,7 @@ def _technical_report_row(
 
 
 def _report_date(item: dict[str, Any]) -> date:
-    daily = item.get("daily") if isinstance(item.get("daily"), dict) else {}
+    daily = _dict_or_empty(item.get("daily"))
     date_text = daily.get("date") or item.get("date")
     parsed = _parse_date(date_text)
     return parsed or _utcnow().date()
@@ -302,6 +300,8 @@ def _candle_datetime(row: dict[str, Any]) -> datetime | None:
     if parsed_date is not None:
         return datetime.combine(parsed_date, time.min)
     value = row.get("timestamp") or row.get("time")
+    if value is None or value == "":
+        return None
     try:
         return datetime.fromtimestamp(int(value), UTC).replace(tzinfo=None)
     except (TypeError, ValueError, OSError):
@@ -336,6 +336,10 @@ def _number(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _dict_or_empty(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _optional_text(value: Any) -> str | None:

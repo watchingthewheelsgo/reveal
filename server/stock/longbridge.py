@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import time
 from datetime import date, datetime
 from decimal import Decimal
@@ -19,6 +20,58 @@ from loguru import logger
 from config.settings import get_settings
 
 _REFRESH_GRACE_SECONDS = 300
+_READ_ONLY_QUERY_COMMANDS = frozenset(
+    {
+        "quote",
+        "depth",
+        "brokers",
+        "trades",
+        "intraday",
+        "kline",
+        "static",
+        "calc-index",
+        "capital",
+        "market-temp",
+        "constituent",
+        "trading",
+        "security-list",
+        "participants",
+        "subscriptions",
+        "news",
+        "filing",
+        "option",
+        "warrant",
+        "financial-report",
+        "financial-statement",
+        "institution-rating",
+        "dividend",
+        "forecast-eps",
+        "consensus",
+        "valuation",
+        "valuation-rank",
+        "analyst-estimates",
+        "fund-holder",
+        "shareholder",
+        "compare",
+        "corp-action",
+        "business-segments",
+        "industry-rank",
+        "industry-peers",
+        "macrodata",
+        "rank",
+        "top-movers",
+        "exchange-rate",
+        "finance-calendar",
+        "short-positions",
+        "short-trades",
+        "insider-trades",
+        "investors",
+        "screener",
+        "search",
+        "search-hot",
+    }
+)
+_QUERY_META_FLAGS = frozenset({"--format", "--schema", "--help", "-h", "-V", "--version"})
 
 
 class LongbridgeAuthError(RuntimeError):
@@ -46,7 +99,7 @@ async def fetch_candlesticks(
     count: int = 260,
     market: str = "US",
 ) -> dict[str, Any]:
-    """Fetch historical candlesticks via the official Longbridge SDK."""
+    """Fetch historical candlesticks via Longbridge terminal/query or SDK."""
     settings = get_settings()
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
     candle_count = max(1, min(int(count), 1000))
@@ -59,14 +112,18 @@ async def fetch_candlesticks(
         return {"candlesticks": cached}
 
     try:
-        payload = await _quote_call(
-            "candlesticks",
-            normalized_symbol,
-            _sdk_period(period),
-            candle_count,
-            _sdk_adjust_type(),
-            _sdk_trade_sessions(),
-        )
+        if settings.is_longbridge_query_configured():
+            rows = await _query_candlesticks(normalized_symbol, period, candle_count)
+        else:
+            payload = await _quote_call(
+                "candlesticks",
+                normalized_symbol,
+                _sdk_period(period),
+                candle_count,
+                _sdk_adjust_type(),
+                _sdk_trade_sessions(),
+            )
+            rows = [_sdk_to_plain(item) for item in (payload if isinstance(payload, list) else [])]
     except Exception as exc:
         stale = await _read_db_cache(cache_key, None)
         if isinstance(stale, list):
@@ -78,7 +135,6 @@ async def fetch_candlesticks(
             return {"candlesticks": stale}
         raise exc
 
-    rows = [_sdk_to_plain(item) for item in (payload if isinstance(payload, list) else [])]
     await _write_db_cache(
         cache_key=cache_key,
         data_type="kline",
@@ -94,7 +150,7 @@ async def fetch_news(
     limit: int = 20,
     market: str = "US",
 ) -> list[dict[str, Any]]:
-    """Fetch recent company news via the official Longbridge SDK."""
+    """Fetch recent company news via Longbridge terminal/query or SDK."""
     settings = get_settings()
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
     item_limit = max(1, min(int(limit), 50))
@@ -107,7 +163,11 @@ async def fetch_news(
         return [item for item in cached if isinstance(item, dict)][:item_limit]
 
     try:
-        payload = await _content_call("news", normalized_symbol)
+        if settings.is_longbridge_query_configured():
+            rows = await _query_list("news", normalized_symbol, "--count", str(item_limit))
+        else:
+            payload = await _content_call("news", normalized_symbol)
+            rows = [_sdk_to_plain(item) for item in (payload if isinstance(payload, list) else [])]
     except Exception as exc:
         stale = await _read_db_cache(cache_key, None)
         if isinstance(stale, list):
@@ -119,7 +179,6 @@ async def fetch_news(
             return [item for item in stale if isinstance(item, dict)][:item_limit]
         raise exc
 
-    rows = [_sdk_to_plain(item) for item in (payload if isinstance(payload, list) else [])]
     await _write_db_cache(
         cache_key=cache_key,
         data_type="news",
@@ -134,7 +193,7 @@ async def fetch_intraday(
     symbol: str,
     market: str = "US",
 ) -> list[dict[str, Any]]:
-    """Fetch latest regular-session intraday points via the official Longbridge SDK."""
+    """Fetch latest regular-session intraday points via Longbridge terminal/query or SDK."""
     settings = get_settings()
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
     cache_key = _cache_key("intraday", normalized_symbol)
@@ -146,7 +205,11 @@ async def fetch_intraday(
         return [item for item in cached if isinstance(item, dict)]
 
     try:
-        payload = await _quote_call("intraday", normalized_symbol)
+        if settings.is_longbridge_query_configured():
+            rows = await _query_list("intraday", normalized_symbol)
+        else:
+            payload = await _quote_call("intraday", normalized_symbol)
+            rows = [_sdk_to_plain(item) for item in (payload if isinstance(payload, list) else [])]
     except Exception as exc:
         stale = await _read_db_cache(cache_key, None)
         if isinstance(stale, list):
@@ -158,7 +221,6 @@ async def fetch_intraday(
             return [item for item in stale if isinstance(item, dict)]
         raise exc
 
-    rows = [_sdk_to_plain(item) for item in (payload if isinstance(payload, list) else [])]
     await _write_db_cache(
         cache_key=cache_key,
         data_type="intraday",
@@ -174,12 +236,22 @@ async def fetch_capital_distribution(
     *,
     market: str = "US",
 ) -> dict[str, Any]:
-    """Fetch intraday capital distribution via the official Longbridge SDK."""
+    """Fetch intraday capital distribution via Longbridge terminal/query or SDK."""
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
+    settings = get_settings()
+    if settings.is_longbridge_query_configured():
+        payload = await _cached_query_payload(
+            data_type="capital",
+            symbol=normalized_symbol,
+            ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
+            cache_parts=("capital", normalized_symbol),
+            query_args=("capital", normalized_symbol),
+        )
+        return payload if isinstance(payload, dict) else {}
     payload = await _cached_quote_payload(
         data_type="capital",
         symbol=normalized_symbol,
-        ttl_seconds=get_settings().market_data_intraday_cache_ttl_seconds,
+        ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
         cache_parts=("capital", normalized_symbol),
         method="capital_distribution",
         args=(normalized_symbol,),
@@ -192,12 +264,24 @@ async def fetch_capital_flow(
     *,
     market: str = "US",
 ) -> list[dict[str, Any]]:
-    """Fetch intraday capital-flow timeline via the official Longbridge SDK."""
+    """Fetch intraday capital-flow timeline via Longbridge terminal/query or SDK."""
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
+    settings = get_settings()
+    if settings.is_longbridge_query_configured():
+        payload = await _cached_query_payload(
+            data_type="capital_flow",
+            symbol=normalized_symbol,
+            ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
+            cache_parts=("capital_flow", normalized_symbol),
+            query_args=("capital", normalized_symbol, "--flow"),
+        )
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        return []
     payload = await _cached_quote_payload(
         data_type="capital_flow",
         symbol=normalized_symbol,
-        ttl_seconds=get_settings().market_data_intraday_cache_ttl_seconds,
+        ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
         cache_parts=("capital_flow", normalized_symbol),
         method="capital_flow",
         args=(normalized_symbol,),
@@ -211,13 +295,25 @@ async def fetch_trades(
     count: int = 200,
     market: str = "US",
 ) -> list[dict[str, Any]]:
-    """Fetch recent tick-by-tick trades via the official Longbridge SDK."""
+    """Fetch recent tick-by-tick trades via Longbridge terminal/query or SDK."""
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
+    settings = get_settings()
     trade_count = max(1, min(int(count), 1000))
+    if settings.is_longbridge_query_configured():
+        payload = await _cached_query_payload(
+            data_type="trades",
+            symbol=normalized_symbol,
+            ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
+            cache_parts=("trades", normalized_symbol, str(trade_count)),
+            query_args=("trades", normalized_symbol, "--count", str(trade_count)),
+        )
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        return []
     payload = await _cached_quote_payload(
         data_type="trades",
         symbol=normalized_symbol,
-        ttl_seconds=get_settings().market_data_intraday_cache_ttl_seconds,
+        ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
         cache_parts=("trades", normalized_symbol, str(trade_count)),
         method="trades",
         args=(normalized_symbol, trade_count),
@@ -230,12 +326,22 @@ async def fetch_depth(
     *,
     market: str = "US",
 ) -> dict[str, Any]:
-    """Fetch Level 2 bid/ask depth via the official Longbridge SDK."""
+    """Fetch Level 2 bid/ask depth via Longbridge terminal/query or SDK."""
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
+    settings = get_settings()
+    if settings.is_longbridge_query_configured():
+        payload = await _cached_query_payload(
+            data_type="depth",
+            symbol=normalized_symbol,
+            ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
+            cache_parts=("depth", normalized_symbol),
+            query_args=("depth", normalized_symbol),
+        )
+        return payload if isinstance(payload, dict) else {}
     payload = await _cached_quote_payload(
         data_type="depth",
         symbol=normalized_symbol,
-        ttl_seconds=get_settings().market_data_intraday_cache_ttl_seconds,
+        ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
         cache_parts=("depth", normalized_symbol),
         method="depth",
         args=(normalized_symbol,),
@@ -248,12 +354,22 @@ async def fetch_trade_stats(
     *,
     market: str = "US",
 ) -> dict[str, Any]:
-    """Fetch price-level trade distribution via the official Longbridge SDK."""
+    """Fetch price-level trade distribution via Longbridge terminal/query or SDK."""
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
+    settings = get_settings()
+    if settings.is_longbridge_query_configured():
+        payload = await _cached_query_payload(
+            data_type="trade_stats",
+            symbol=normalized_symbol,
+            ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
+            cache_parts=("trade_stats", normalized_symbol),
+            query_args=("trade-stats", normalized_symbol),
+        )
+        return payload if isinstance(payload, dict) else {}
     payload = await _cached_quote_payload(
         data_type="trade_stats",
         symbol=normalized_symbol,
-        ttl_seconds=get_settings().market_data_intraday_cache_ttl_seconds,
+        ttl_seconds=settings.market_data_intraday_cache_ttl_seconds,
         cache_parts=("trade_stats", normalized_symbol),
         method="trade_stats",
         args=(normalized_symbol,),
@@ -268,13 +384,25 @@ async def fetch_short_trades(
     count: int = 20,
     market: str = "US",
 ) -> dict[str, Any]:
-    """Fetch daily short-sale volume records via the official Longbridge SDK."""
+    """Fetch daily short-sale volume records via Longbridge terminal/query or SDK."""
     normalized_symbol = normalize_longbridge_symbol(symbol, market=market)
+    settings = get_settings()
     record_count = max(1, min(int(count), 100))
+    if settings.is_longbridge_query_configured():
+        payload = await _cached_query_payload(
+            data_type="short_trades",
+            symbol=normalized_symbol,
+            ttl_seconds=settings.market_data_cache_ttl_seconds,
+            cache_parts=("short_trades", normalized_symbol, str(record_count)),
+            query_args=("short-trades", normalized_symbol, "--count", str(record_count)),
+        )
+        if isinstance(payload, dict):
+            return payload
+        return {"items": payload} if isinstance(payload, list) else {}
     payload = await _cached_quote_payload(
         data_type="short_trades",
         symbol=normalized_symbol,
-        ttl_seconds=get_settings().market_data_cache_ttl_seconds,
+        ttl_seconds=settings.market_data_cache_ttl_seconds,
         cache_parts=("short_trades", normalized_symbol, str(record_count)),
         method="short_trades",
         args=(normalized_symbol, record_count),
@@ -388,6 +516,209 @@ def longbridge_ticker_from_symbol(symbol: str) -> str:
     if "/" in normalized:
         normalized = normalized.split("/")[-1]
     return normalized.split(".", 1)[0]
+
+
+async def run_longbridge_cli_json(args: str | list[str] | tuple[str, ...]) -> Any:
+    """Run a read-only Longbridge terminal command and return parsed JSON output."""
+    query_args = _parse_query_args(args)
+    _validate_read_only_query_args(query_args)
+    return await _run_longbridge_query(*query_args, "--format", "json")
+
+
+def _parse_query_args(args: str | list[str] | tuple[str, ...]) -> list[str]:
+    if isinstance(args, str):
+        text = args.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "Longbridge query args must be shell text or a JSON string array"
+                ) from exc
+            if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+                raise ValueError("Longbridge query args JSON must be an array of strings")
+            return [item.strip() for item in parsed if item.strip()]
+        return shlex.split(text)
+    return [str(item).strip() for item in args if str(item).strip()]
+
+
+def _validate_read_only_query_args(args: list[str]) -> None:
+    if not args:
+        raise ValueError("Longbridge query args are required")
+    if args[0] in {"longbridge", "longbridge-terminal"}:
+        args.pop(0)
+    if not args:
+        raise ValueError("Longbridge query command is required")
+    command = args[0]
+    if command not in _READ_ONLY_QUERY_COMMANDS:
+        raise ValueError(
+            f"Longbridge command '{command}' is not allowed. "
+            "Only read-only market/news/fundamental data commands may be used."
+        )
+    for index, arg in enumerate(args):
+        if "\x00" in arg:
+            raise ValueError("Longbridge query args must not contain NUL bytes")
+        if arg in _QUERY_META_FLAGS:
+            raise ValueError(
+                f"Longbridge query arg '{arg}' is managed by Reveal and cannot be passed"
+            )
+        if index > 0 and arg.startswith("--format="):
+            raise ValueError("Longbridge query output format is managed by Reveal")
+
+
+async def _query_candlesticks(symbol: str, period: str, count: int) -> list[dict[str, Any]]:
+    return await _query_list(
+        "kline",
+        symbol,
+        "--period",
+        _query_period(period),
+        "--count",
+        str(count),
+        "--adjust",
+        "none",
+    )
+
+
+async def _query_list(*args: str) -> list[dict[str, Any]]:
+    payload = await _run_longbridge_query(*args, "--format", "json")
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("items", "data", "list", "rows", "news"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+async def _query_object(*args: str) -> dict[str, Any]:
+    payload = await _run_longbridge_query(*args, "--format", "json")
+    if isinstance(payload, dict):
+        return payload
+    return {"items": payload} if isinstance(payload, list) else {}
+
+
+async def _run_longbridge_query(*args: str) -> Any:
+    settings = get_settings()
+    command = [*shlex.split(settings.longbridge_query_command), *args]
+    if not command:
+        raise LongbridgeAuthError("LONGBRIDGE_QUERY_COMMAND is empty")
+    env = os.environ.copy()
+    if settings.longbridge_query_home:
+        env["HOME"] = str(Path(settings.longbridge_query_home).expanduser())
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise LongbridgeAuthError(
+            f"Longbridge query command not found: {command[0]}. "
+            "Install longbridge-terminal in the Docker image or set LONGBRIDGE_QUERY_COMMAND."
+        ) from exc
+
+    timeout_seconds = max(0.01, float(settings.longbridge_sdk_timeout_seconds))
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
+    except TimeoutError as exc:
+        process.kill()
+        await process.wait()
+        raise TimeoutError(
+            f"Longbridge query timed out after {timeout_seconds:g}s: {_safe_command(command)}"
+        ) from exc
+
+    stdout_text = stdout.decode("utf-8", errors="replace").strip()
+    stderr_text = stderr.decode("utf-8", errors="replace").strip()
+    if process.returncode != 0:
+        detail = _clip_error(stderr_text or stdout_text or f"exit={process.returncode}")
+        raise RuntimeError(f"Longbridge query failed: {_safe_command(command)}: {detail}")
+    if not stdout_text:
+        return None
+    try:
+        return json.loads(stdout_text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Longbridge query returned non-JSON output: {_safe_command(command)}"
+        ) from exc
+
+
+def _query_period(period: str) -> str:
+    normalized = period.strip().lower()
+    mapping = {
+        "d": "day",
+        "1d": "day",
+        "daily": "day",
+        "day": "day",
+        "w": "week",
+        "1w": "week",
+        "weekly": "week",
+        "week": "week",
+        "m": "month",
+        "1mo": "month",
+        "monthly": "month",
+        "month": "month",
+        "y": "year",
+        "1y": "year",
+        "yearly": "year",
+        "year": "year",
+    }
+    return mapping.get(normalized, "day")
+
+
+def _safe_command(command: list[str]) -> str:
+    return " ".join(shlex.quote(part) for part in command)
+
+
+def _clip_error(text: str, max_length: int = 500) -> str:
+    normalized = " ".join(text.split())
+    if len(normalized) <= max_length:
+        return normalized
+    return normalized[: max_length - 1].rstrip() + "…"
+
+
+async def _cached_query_payload(
+    *,
+    data_type: str,
+    symbol: str,
+    ttl_seconds: int | None,
+    cache_parts: tuple[str, ...],
+    query_args: tuple[str, ...],
+) -> Any:
+    cache_key = _cache_key(*cache_parts)
+    cached = await _read_db_cache(cache_key, ttl_seconds)
+    if cached is not None:
+        return cached
+    cached = _read_file_cache(cache_key, ttl_seconds)
+    if cached is not None:
+        return cached
+
+    try:
+        payload = await _run_longbridge_query(*query_args, "--format", "json")
+    except Exception as exc:
+        stale = await _read_db_cache(cache_key, None)
+        if stale is not None:
+            logger.debug("Using stale Longbridge {} DB cache for {}", data_type, symbol)
+            return stale
+        stale = _read_file_cache(cache_key, None)
+        if stale is not None:
+            logger.debug("Using stale Longbridge {} file cache for {}", data_type, symbol)
+            return stale
+        raise exc
+
+    plain = _sdk_to_plain(payload)
+    await _write_db_cache(
+        cache_key=cache_key,
+        data_type=data_type,
+        symbol=symbol,
+        payload=plain,
+    )
+    _write_file_cache(cache_key, plain)
+    return plain
 
 
 async def _cached_quote_payload(
@@ -519,6 +850,8 @@ async def _sdk_config() -> Any:
         )
 
     token_data = _read_token_file()
+    if _should_refresh(token_data):
+        token_data = await refresh_access_token()
     client_id = str(token_data.get("client_id") or "").strip()
     if not client_id:
         raise LongbridgeAuthError(
@@ -539,19 +872,67 @@ async def _sdk_config() -> Any:
 def _sync_sdk_oauth_token(token_data: dict[str, Any], client_id: str) -> None:
     if not token_data.get("access_token") or not token_data.get("refresh_token"):
         return
+    sdk_token = _sdk_oauth_token_data(token_data)
     source_path = Path(get_settings().longbridge_oauth_token_path).expanduser()
     for token_path in _sdk_oauth_token_paths(client_id):
         try:
             token_path.parent.mkdir(parents=True, exist_ok=True)
-            should_write = not token_path.exists()
-            if not should_write and source_path.exists():
-                should_write = source_path.stat().st_mtime >= token_path.stat().st_mtime
-            if not should_write:
+            if not _sdk_oauth_cache_needs_write(token_path, source_path, sdk_token):
                 continue
-            token_path.write_text(json.dumps(token_data, ensure_ascii=False), encoding="utf-8")
+            token_path.write_text(json.dumps(sdk_token, ensure_ascii=False), encoding="utf-8")
             os.chmod(token_path, 0o600)
         except Exception:
             logger.debug("Failed to sync Longbridge OAuth token into SDK cache", exc_info=True)
+
+
+def _sdk_oauth_token_data(token_data: dict[str, Any]) -> dict[str, Any]:
+    """Return the compact token schema expected by Longbridge SDK OAuthBuilder."""
+    saved_at = _to_int(token_data.get("saved_at")) or int(time.time())
+    expires_in = _to_int(token_data.get("expires_in")) or 0
+    expires_at = _to_int(token_data.get("expires_at")) or (
+        saved_at + expires_in if expires_in else saved_at
+    )
+    return {
+        "client_id": str(token_data.get("client_id") or ""),
+        "access_token": str(token_data.get("access_token") or ""),
+        "refresh_token": str(token_data.get("refresh_token") or ""),
+        "expires_at": expires_at,
+    }
+
+
+def _sdk_oauth_cache_needs_write(
+    token_path: Path,
+    source_path: Path,
+    sdk_token: dict[str, Any],
+) -> bool:
+    if not token_path.exists():
+        return True
+
+    if source_path.exists():
+        try:
+            if source_path.stat().st_mtime >= token_path.stat().st_mtime:
+                return True
+        except OSError:
+            pass
+
+    try:
+        cached = json.loads(token_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    if not isinstance(cached, dict):
+        return True
+
+    legacy_keys = {"expires_in", "saved_at", "scope", "token_type"}
+    if legacy_keys.intersection(cached) or "expires_at" not in cached:
+        return True
+
+    for key in ("client_id", "access_token", "refresh_token"):
+        if str(cached.get(key) or "") != str(sdk_token.get(key) or ""):
+            return True
+
+    cached_expires_at = _to_int(cached.get("expires_at"))
+    sdk_expires_at = _to_int(sdk_token.get("expires_at"))
+    return cached_expires_at != sdk_expires_at
 
 
 def _sdk_oauth_token_paths(client_id: str) -> list[Path]:

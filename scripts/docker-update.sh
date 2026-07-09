@@ -17,6 +17,11 @@ LONGBRIDGE_API_BASE="${LONGBRIDGE_API_BASE:-https://openapi.longbridge.cn}"
 LONGBRIDGE_TOKEN_FILE="${LONGBRIDGE_TOKEN_FILE:-reveal-oauth.json}"
 LONGBRIDGE_SECRET_DIR="${LONGBRIDGE_SECRET_DIR:-/opt/reveal/secrets/longbridge}"
 LONGBRIDGE_SECRET_CONTAINER_DIR="${LONGBRIDGE_SECRET_CONTAINER_DIR:-/app/secrets/longbridge}"
+LONGBRIDGE_QUERY_HOME_HOST="${LONGBRIDGE_QUERY_HOME_HOST:-/opt/reveal/secrets/longbridge-home}"
+LONGBRIDGE_QUERY_HOME_CONTAINER="${LONGBRIDGE_QUERY_HOME_CONTAINER:-/app/secrets/longbridge-home}"
+LONGBRIDGE_QUERY_COMMAND="${LONGBRIDGE_QUERY_COMMAND:-longbridge}"
+LONGBRIDGE_QUERY_REQUIRED="${LONGBRIDGE_QUERY_REQUIRED:-true}"
+LONGBRIDGE_SMOKE_SYMBOL="${LONGBRIDGE_SMOKE_SYMBOL:-RKLB.US}"
 
 OLD_CONTAINER=""
 
@@ -102,7 +107,18 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 LONG_BRIDGE_DOCKER_ARGS=()
+LONG_BRIDGE_QUERY_DOCKER_ARGS=(
+  -e "HOME=${LONGBRIDGE_QUERY_HOME_CONTAINER}"
+  -e "LONGBRIDGE_ENABLED=true"
+  -e "LONGBRIDGE_QUERY_ENABLED=true"
+  -e "LONGBRIDGE_QUERY_COMMAND=${LONGBRIDGE_QUERY_COMMAND}"
+  -e "LONGBRIDGE_QUERY_HOME=${LONGBRIDGE_QUERY_HOME_CONTAINER}"
+  -v "${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw"
+)
 LONG_BRIDGE_TOKEN_HOST_PATH="$(resolve_longbridge_token_path || true)"
+
+mkdir -p "$LONGBRIDGE_QUERY_HOME_HOST"
+chmod 700 "$LONGBRIDGE_QUERY_HOME_HOST" || true
 
 if [[ -n "$LONG_BRIDGE_TOKEN_HOST_PATH" && -f "$LONG_BRIDGE_TOKEN_HOST_PATH" ]]; then
   LONG_BRIDGE_TOKEN_HOST_DIR="$(cd "$(dirname "$LONG_BRIDGE_TOKEN_HOST_PATH")" && pwd)"
@@ -131,6 +147,9 @@ else
   fi
 fi
 
+LONG_BRIDGE_DOCKER_ARGS+=("${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}")
+log "Longbridge query home will be mounted: ${LONGBRIDGE_QUERY_HOME_HOST} -> ${LONGBRIDGE_QUERY_HOME_CONTAINER}"
+
 log "Pull latest code"
 git pull "$PULL_MODE"
 
@@ -139,6 +158,33 @@ if [[ "${NO_CACHE:-}" == "1" ]]; then
   docker build --no-cache -t "$IMAGE_NAME" .
 else
   docker build -t "$IMAGE_NAME" .
+fi
+
+if truthy "$LONGBRIDGE_QUERY_REQUIRED"; then
+  log "Longbridge query preflight: auth/API check"
+  if ! docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
+    "$LONGBRIDGE_QUERY_COMMAND" check --format json >/dev/null; then
+    cat >&2 <<EOF
+ERROR: Longbridge query auth check failed inside Docker.
+
+Generate or refresh the container-local Longbridge terminal auth in the mounted home:
+  docker run --rm -it \\
+    -e HOME=${LONGBRIDGE_QUERY_HOME_CONTAINER} \\
+    -v ${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw \\
+    ${IMAGE_NAME} \\
+    ${LONGBRIDGE_QUERY_COMMAND} auth login --auth-code '<CODE_FROM_OPEN_LONGBRIDGE_CONNECT>'
+
+Then rerun ${0}.
+EOF
+    exit 1
+  fi
+
+  log "Longbridge query preflight: K-line smoke test ${LONGBRIDGE_SMOKE_SYMBOL}"
+  if ! docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
+    "$LONGBRIDGE_QUERY_COMMAND" kline "$LONGBRIDGE_SMOKE_SYMBOL" \
+    --period day --count 5 --format json >/dev/null; then
+    die "Longbridge query K-line smoke test failed inside Docker."
+  fi
 fi
 
 mkdir -p "$DATA_DIR"

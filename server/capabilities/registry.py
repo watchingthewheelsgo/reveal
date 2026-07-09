@@ -122,10 +122,18 @@ EXTERNAL_SERVICES: tuple[ExternalServiceSpec, ...] = (
     ),
     ExternalServiceSpec(
         id="market.longbridge",
-        title="Longbridge OpenAPI",
+        title="Longbridge Terminal/OpenAPI",
         kind="external_api",
-        description="OAuth Bearer API，用于美股/港股等行情异动发现和行情权限状态。",
-        config_keys=("LONGBRIDGE_ENABLED", "LONGBRIDGE_OAUTH_TOKEN_PATH"),
+        description=(
+            "Longbridge 官方 terminal/CLI 和 OpenAPI，用于 K 线、新闻、资金流、逐笔成交、"
+            "盘口和异动数据。"
+        ),
+        config_keys=(
+            "LONGBRIDGE_ENABLED",
+            "LONGBRIDGE_QUERY_ENABLED",
+            "LONGBRIDGE_QUERY_COMMAND",
+            "LONGBRIDGE_QUERY_HOME",
+        ),
     ),
     ExternalServiceSpec(
         id="market.nasdaq",
@@ -285,6 +293,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
             "mcp__reveal__technical_watch_add",
             "mcp__reveal__technical_watch_remove",
             "mcp__reveal__technical_watch_report",
+            "mcp__reveal__longbridge_query",
         ),
         external_services=(
             "database.app",

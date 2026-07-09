@@ -245,7 +245,8 @@ def _agent_message_operation_guidance() -> str:
     if is_capability_enabled("stock.technical_watch"):
         operations.append(
             "- 盘后技术分析关注列表: technical_watch_list、technical_watch_add、"
-            "technical_watch_remove、technical_watch_report。"
+            "technical_watch_remove、technical_watch_report；需要原始行情证据时用 "
+            "longbridge_query。"
         )
     if is_capability_enabled("portfolio.view"):
         operations.append("- 当前持仓: portfolio。")
@@ -305,6 +306,12 @@ def _agent_message_chat_guidance() -> str:
             "海龟突破、支撑/阻力、Longbridge 资金/逐笔/盘口/做空线索和盘中公司新闻；"
             "技术分析 K 线必须来自 Longbridge；Longbridge K 线不可用时直接报错，不用 "
             "Nasdaq/yfinance 代替。新闻可来自 Longbridge 和 Finnhub。"
+        )
+        lines.append(
+            "如果需要补充原始 Longbridge 数据，调用 longbridge_query；参数是 Longbridge "
+            "Terminal 的只读命令片段，例如 `kline RKLB.US --period day --count 100`、"
+            "`intraday RKLB.US --session all`、`capital RKLB.US --flow` 或 "
+            "`news RKLB.US --count 20`。不要调用 Nasdaq/yfinance 获取技术分析 K 线。"
         )
     if is_capability_enabled("portfolio.holding_marker"):
         lines.append(

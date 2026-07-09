@@ -44,6 +44,7 @@ class CapabilityRegistryTest(unittest.TestCase):
         self.assertIn("mcp__reveal__technical_watch_list", tools)
         self.assertIn("mcp__reveal__technical_watch_add", tools)
         self.assertIn("mcp__reveal__technical_watch_report", tools)
+        self.assertIn("mcp__reveal__longbridge_query", tools)
         self.assertIn("mcp__reveal__market_movers_check", tools)
         self.assertIn("mcp__reveal__market_movers_recent", tools)
         self.assertIn("mcp__reveal__system_status", tools)
@@ -195,6 +196,7 @@ class CapabilityRegistryTest(unittest.TestCase):
         self.assertNotIn("/research", help_text)
         self.assertIn("mcp__reveal__technical_watch_add", tools)
         self.assertIn("mcp__reveal__technical_watch_report", tools)
+        self.assertIn("mcp__reveal__longbridge_query", tools)
         self.assertNotIn("mcp__reveal__stock_news", tools)
         self.assertNotIn("mcp__reveal__verified_market_snapshot", tools)
 

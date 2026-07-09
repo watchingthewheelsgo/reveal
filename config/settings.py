@@ -227,6 +227,9 @@ class Settings(BaseSettings):
         default="https://openapi.longbridge.cn", alias="LONGBRIDGE_API_BASE"
     )
     longbridge_oauth_token_path: str = Field(default="", alias="LONGBRIDGE_OAUTH_TOKEN_PATH")
+    longbridge_query_enabled: bool = Field(default=True, alias="LONGBRIDGE_QUERY_ENABLED")
+    longbridge_query_command: str = Field(default="longbridge", alias="LONGBRIDGE_QUERY_COMMAND")
+    longbridge_query_home: str = Field(default="", alias="LONGBRIDGE_QUERY_HOME")
     longbridge_movers_enabled: bool = Field(default=True, alias="LONGBRIDGE_MOVERS_ENABLED")
     longbridge_movers_market: str = Field(default="US", alias="LONGBRIDGE_MOVERS_MARKET")
     longbridge_movers_interval_seconds: int = Field(
@@ -238,8 +241,15 @@ class Settings(BaseSettings):
     def is_longbridge_configured(self) -> bool:
         return bool(self.longbridge_enabled and self.longbridge_oauth_token_path)
 
+    def is_longbridge_query_configured(self) -> bool:
+        return bool(
+            self.longbridge_enabled
+            and self.longbridge_query_enabled
+            and self.longbridge_query_command.strip()
+        )
+
     def is_longbridge_kline_configured(self) -> bool:
-        return self.is_longbridge_configured()
+        return self.is_longbridge_query_configured() or self.is_longbridge_configured()
 
     # Twitter monitor
     twitter_accounts: Annotated[list[str], NoDecode] = Field(

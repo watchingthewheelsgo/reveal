@@ -6,8 +6,9 @@ import asyncio
 import struct
 import zlib
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from loguru import logger
@@ -157,17 +158,18 @@ async def get_technical_watch_report_payload(
                     "data_notes": ["技术分析 K 线必须来自 Longbridge；本次 Longbridge 响应超时。"],
                 }
             )
-        except Exception:
-            logger.exception("Longbridge technical watch report failed for {}", ticker)
+        except Exception as exc:
+            error_detail = _technical_error_detail(exc)
+            logger.exception("Longbridge technical watch report failed for {}: {}", ticker, exc)
             reports.append(
                 {
                     "ticker": ticker,
                     "status": "error",
-                    "watch_points": ["Longbridge K 线获取失败，技术分析未生成。"],
-                    "news": [],
-                    "data_notes": [
-                        "技术分析 K 线必须来自 Longbridge；请检查 token、权限、网络或 SDK。"
+                    "watch_points": [
+                        f"Longbridge K 线获取失败，技术分析未生成。原因: {error_detail}"
                     ],
+                    "news": [],
+                    "data_notes": [f"技术分析 K 线必须来自 Longbridge；失败原因: {error_detail}"],
                 }
             )
 
@@ -214,6 +216,24 @@ async def build_technical_analysis_payload(ticker: str) -> dict[str, Any]:
     indicator_votes = _indicator_vote_snapshot(history, closes, macd, rsi_14)
     candlestick = _candlestick_snapshot(history)
     turtle = _turtle_snapshot(history)
+    smc = _smc_snapshot(history)
+    methodology = _longbridge_technical_methodology()
+    trend = _trend_channel_snapshot(history, current_price, smas)
+    interpretation = _technical_interpretation(
+        current_price=current_price,
+        smas=smas,
+        levels=levels,
+        macd=macd,
+        volume=volume,
+        pullback=pullback,
+        rsi_14=rsi_14,
+        indicator_votes=indicator_votes,
+        candlestick=candlestick,
+        turtle=turtle,
+        smc=smc,
+        trend=trend,
+        order_flow=order_flow,
+    )
 
     watch_points = _watch_points(
         current_price=current_price,
@@ -226,6 +246,7 @@ async def build_technical_analysis_payload(ticker: str) -> dict[str, Any]:
         indicator_votes=indicator_votes,
         candlestick=candlestick,
         turtle=turtle,
+        smc=smc,
         order_flow=order_flow,
         news=news,
     )
@@ -250,12 +271,24 @@ async def build_technical_analysis_payload(ticker: str) -> dict[str, Any]:
         "indicator_votes": indicator_votes,
         "candlestick": candlestick,
         "turtle": turtle,
+        "smc": smc,
+        "methodology": methodology,
+        "trend": trend,
+        "interpretation": interpretation,
         "volume": volume,
         "pullback": pullback,
         "news": news,
         "watch_points": watch_points,
         "data_notes": _data_notes(data, order_flow),
     }
+
+
+def _technical_error_detail(exc: Exception, *, max_length: int = 260) -> str:
+    message = str(exc).strip() or exc.__class__.__name__
+    detail = f"{exc.__class__.__name__}: {message}"
+    if len(detail) <= max_length:
+        return detail
+    return detail[: max_length - 1].rstrip() + "…"
 
 
 async def run_technical_watch_analysis_cycle(adapters: dict[str, Any]) -> list[dict[str, Any]]:
@@ -345,9 +378,10 @@ async def _persist_technical_watch_reports(
 
 async def send_technical_watch_charts(adapter: Any, chat_id: str, payload: dict[str, Any]) -> None:
     """Send chart attachments for adapters that support image bytes."""
-    send_image = getattr(adapter, "send_image_bytes", None)
-    if not callable(send_image):
+    raw_send_image = getattr(adapter, "send_image_bytes", None)
+    if not callable(raw_send_image):
         return
+    send_image = cast(Callable[..., Awaitable[Any]], raw_send_image)
     for item in payload.get("items") or []:
         if not isinstance(item, dict) or item.get("status") != "ok":
             continue
@@ -385,10 +419,12 @@ async def _send_embedded_chart_report_card(
     if not items:
         return False
 
-    upload_image_bytes = getattr(adapter, "upload_image_bytes", None)
-    send_card = getattr(adapter, "send_card", None)
-    if not callable(upload_image_bytes) or not callable(send_card):
+    raw_upload_image_bytes = getattr(adapter, "upload_image_bytes", None)
+    raw_send_card = getattr(adapter, "send_card", None)
+    if not callable(raw_upload_image_bytes) or not callable(raw_send_card):
         return False
+    upload_image_bytes = cast(Callable[..., Awaitable[Any]], raw_upload_image_bytes)
+    send_card = cast(Callable[..., Awaitable[Any]], raw_send_card)
 
     for item in items:
         ticker = str(item.get("ticker") or "TECH")
@@ -549,10 +585,14 @@ def _format_single_report(item: dict[str, Any]) -> list[str]:
     change_text = _fmt_pct(item.get("change_pct"), signed=True)
     lines = [
         f"*{ticker} — {item.get('name') or ticker}*",
+        _format_methodology(item.get("methodology")),
+        _format_interpretation_verdict(item.get("interpretation")),
+        *_format_interpretation_highlights(item.get("interpretation")),
         f"价格: {_fmt_money(item.get('current_price'))} | 昨日涨跌: {change_text}",
         _format_daily_snapshot(item.get("daily")),
         _format_intraday_chart(item.get("intraday")),
         _format_high_low_snapshot(item.get("daily")),
+        _format_trend_snapshot(item.get("trend")),
         (
             "均线: "
             f"MA5 {_fmt_money(item['sma'].get('sma_5'))} / "
@@ -575,6 +615,7 @@ def _format_single_report(item: dict[str, Any]) -> list[str]:
         _format_indicator_votes(item.get("indicator_votes")),
         _format_candlestick(item.get("candlestick")),
         _format_turtle(item.get("turtle")),
+        _format_smc(item.get("smc")),
         _format_volume_snapshot(item.get("volume")),
         _format_order_flow_snapshot(item.get("order_flow")),
         (
@@ -890,18 +931,12 @@ async def _fetch_order_flow_snapshot(ticker: str, data: dict[str, Any]) -> dict[
             values[name] = result
 
     return _order_flow_snapshot(
-        capital=values.get("capital") if isinstance(values.get("capital"), dict) else {},
-        capital_flow=(
-            values.get("capital_flow") if isinstance(values.get("capital_flow"), list) else []
-        ),
-        trades=values.get("trades") if isinstance(values.get("trades"), list) else [],
-        depth=values.get("depth") if isinstance(values.get("depth"), dict) else {},
-        trade_stats=(
-            values.get("trade_stats") if isinstance(values.get("trade_stats"), dict) else {}
-        ),
-        short_trades=(
-            values.get("short_trades") if isinstance(values.get("short_trades"), dict) else {}
-        ),
+        capital=_dict_or_empty(values.get("capital")),
+        capital_flow=_dict_list_or_empty(values.get("capital_flow")),
+        trades=_dict_list_or_empty(values.get("trades")),
+        depth=_dict_or_empty(values.get("depth")),
+        trade_stats=_dict_or_empty(values.get("trade_stats")),
+        short_trades=_dict_or_empty(values.get("short_trades")),
     )
 
 
@@ -931,8 +966,8 @@ def _order_flow_snapshot(
 
 
 def _capital_snapshot(value: dict[str, Any]) -> dict[str, Any]:
-    capital_in = value.get("capital_in") if isinstance(value.get("capital_in"), dict) else {}
-    capital_out = value.get("capital_out") if isinstance(value.get("capital_out"), dict) else {}
+    capital_in = _dict_or_empty(value.get("capital_in"))
+    capital_out = _dict_or_empty(value.get("capital_out"))
     if not capital_in and not capital_out:
         return {"available": False}
 
@@ -1742,6 +1777,231 @@ def _turtle_snapshot(history: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _smc_snapshot(history: list[dict[str, Any]]) -> dict[str, Any]:
+    """Basic Smart Money Concepts snapshot from Longbridge OHLCV bars."""
+    if len(history) < 20:
+        return {"available": False, "signal": "数据不足"}
+
+    latest_close = _number(history[-1].get("close"))
+    if latest_close is None:
+        return {"available": False, "signal": "数据不足"}
+
+    swings = _swing_points(history, lookback=2)
+    swing_highs = [
+        item for item in swings if item["type"] == "high" and item["index"] < len(history) - 1
+    ]
+    swing_lows = [
+        item for item in swings if item["type"] == "low" and item["index"] < len(history) - 1
+    ]
+    last_high = swing_highs[-1] if swing_highs else None
+    last_low = swing_lows[-1] if swing_lows else None
+
+    bos: dict[str, Any] | None = None
+    if last_high and latest_close > float(last_high["price"]):
+        bos = {
+            "direction": "bullish",
+            "label": "看涨 BOS",
+            "level": last_high["price"],
+            "date": last_high["date"],
+        }
+    elif last_low and latest_close < float(last_low["price"]):
+        bos = {
+            "direction": "bearish",
+            "label": "看跌 BOS",
+            "level": last_low["price"],
+            "date": last_low["date"],
+        }
+
+    trend = _recent_structure_trend(history)
+    choch: dict[str, Any] | None = None
+    if bos and bos["direction"] == "bullish" and trend == "down":
+        choch = {**bos, "label": "多头 ChoCH"}
+    elif bos and bos["direction"] == "bearish" and trend == "up":
+        choch = {**bos, "label": "空头 ChoCH"}
+
+    recent_fvg = _recent_fvg(history)
+    order_block = _order_block_snapshot(history, bos or choch)
+    liquidity = _liquidity_zones(history)
+
+    if bos and bos["direction"] == "bullish":
+        signal = "多头结构"
+        bias = "关注回踩结构突破位/FVG 是否承接"
+    elif bos and bos["direction"] == "bearish":
+        signal = "空头结构"
+        bias = "关注反弹至订单块/前支撑转阻力后的抛压"
+    else:
+        signal = "结构中性"
+        bias = "等待 BOS/ChoCH 或流动性区域被有效突破"
+
+    return {
+        "available": True,
+        "signal": signal,
+        "trend": trend,
+        "bos": bos,
+        "choch": choch,
+        "fvg": recent_fvg,
+        "order_block": order_block,
+        "liquidity": liquidity,
+        "bias": bias,
+    }
+
+
+def _swing_points(history: list[dict[str, Any]], lookback: int = 2) -> list[dict[str, Any]]:
+    swings: list[dict[str, Any]] = []
+    for index in range(lookback, len(history) - lookback):
+        window = history[index - lookback : index + lookback + 1]
+        current = history[index]
+        high = _number(current.get("high"))
+        low = _number(current.get("low"))
+        if high is None or low is None:
+            continue
+        other_highs = [
+            _number(row.get("high")) for offset, row in enumerate(window) if offset != lookback
+        ]
+        other_lows = [
+            _number(row.get("low")) for offset, row in enumerate(window) if offset != lookback
+        ]
+        clean_highs = [value for value in other_highs if value is not None]
+        clean_lows = [value for value in other_lows if value is not None]
+        if clean_highs and high > max(clean_highs):
+            swings.append(
+                {
+                    "type": "high",
+                    "index": index,
+                    "date": str(current.get("date") or current.get("time") or ""),
+                    "price": high,
+                }
+            )
+        if clean_lows and low < min(clean_lows):
+            swings.append(
+                {
+                    "type": "low",
+                    "index": index,
+                    "date": str(current.get("date") or current.get("time") or ""),
+                    "price": low,
+                }
+            )
+    return sorted(swings, key=lambda item: int(item["index"]))
+
+
+def _recent_structure_trend(history: list[dict[str, Any]]) -> str:
+    closes = [_number(row.get("close")) for row in history[-21:]]
+    closes = [value for value in closes if value is not None]
+    if len(closes) < 2:
+        return "unknown"
+    if closes[-1] > closes[0]:
+        return "up"
+    if closes[-1] < closes[0]:
+        return "down"
+    return "flat"
+
+
+def _recent_fvg(history: list[dict[str, Any]]) -> dict[str, Any] | None:
+    gaps: list[dict[str, Any]] = []
+    for index in range(max(0, len(history) - 15), len(history) - 2):
+        first = history[index]
+        third = history[index + 2]
+        first_high = _number(first.get("high"))
+        first_low = _number(first.get("low"))
+        third_high = _number(third.get("high"))
+        third_low = _number(third.get("low"))
+        if None in {first_high, first_low, third_high, third_low}:
+            continue
+        assert first_high is not None
+        assert first_low is not None
+        assert third_high is not None
+        assert third_low is not None
+        later = history[index + 3 :]
+        if first_high < third_low:
+            filled = any((_number(row.get("low")) or float("inf")) <= first_high for row in later)
+            gaps.append(
+                {
+                    "direction": "bullish",
+                    "label": "看涨 FVG",
+                    "low": first_high,
+                    "high": third_low,
+                    "date": str(third.get("date") or third.get("time") or ""),
+                    "filled": filled,
+                }
+            )
+        if first_low > third_high:
+            filled = any((_number(row.get("high")) or 0.0) >= first_low for row in later)
+            gaps.append(
+                {
+                    "direction": "bearish",
+                    "label": "看跌 FVG",
+                    "low": third_high,
+                    "high": first_low,
+                    "date": str(third.get("date") or third.get("time") or ""),
+                    "filled": filled,
+                }
+            )
+    return gaps[-1] if gaps else None
+
+
+def _order_block_snapshot(
+    history: list[dict[str, Any]], structure_signal: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if not structure_signal:
+        return None
+    direction = str(structure_signal.get("direction") or "")
+    candidates = history[-12:-1]
+    if direction == "bullish":
+        rows = [
+            row
+            for row in candidates
+            if (_number(row.get("close")) or 0.0) < (_number(row.get("open")) or 0.0)
+        ]
+        ob_direction = "bullish"
+        label = "看涨订单块"
+    elif direction == "bearish":
+        rows = [
+            row
+            for row in candidates
+            if (_number(row.get("close")) or 0.0) > (_number(row.get("open")) or 0.0)
+        ]
+        ob_direction = "bearish"
+        label = "看跌订单块"
+    else:
+        return None
+    if not rows:
+        return None
+    row = rows[-1]
+    return {
+        "direction": ob_direction,
+        "label": label,
+        "low": _number(row.get("low")),
+        "high": _number(row.get("high")),
+        "date": str(row.get("date") or row.get("time") or ""),
+    }
+
+
+def _liquidity_zones(history: list[dict[str, Any]]) -> dict[str, Any]:
+    recent = history[-20:] if len(history) >= 20 else history
+    highs = [_number(row.get("high")) for row in recent]
+    lows = [_number(row.get("low")) for row in recent]
+    clean_highs = [value for value in highs if value is not None]
+    clean_lows = [value for value in lows if value is not None]
+    return {
+        "buy_side": max(clean_highs) if clean_highs else None,
+        "sell_side": min(clean_lows) if clean_lows else None,
+    }
+
+
+def _longbridge_technical_methodology() -> dict[str, Any]:
+    return {
+        "skill": "longbridge-technical",
+        "source": "Longbridge Skill",
+        "references": [
+            "technical.md: MACD/RSI/KDJ/Bollinger/EMA/ADX/OBV 七指标投票",
+            "candlestick.md: 近5日K线形态识别",
+            "turtle-signal.md: 20/55日突破、20日ATR(N值)",
+            "smc.md: BOS/ChoCH/FVG/Order Block 结构线索",
+        ],
+        "data_policy": "OHLCV K线必须来自 Longbridge；不可用时直接报错。",
+    }
+
+
 def _pattern(row: dict[str, Any], name: str, score: int) -> dict[str, Any]:
     return {
         "date": str(row.get("date") or ""),
@@ -1820,6 +2080,319 @@ def _int_vote(value: Any) -> int | None:
         return None
 
 
+def _trend_channel_snapshot(
+    history: list[dict[str, Any]],
+    current_price: float | None,
+    smas: dict[int, float | None],
+) -> dict[str, Any]:
+    if len(history) < 20 or current_price is None:
+        return {"available": False, "state": "趋势数据不足"}
+
+    recent = history[-20:]
+    previous = history[-40:-20] if len(history) >= 40 else []
+    closes = [_number(row.get("close")) for row in recent]
+    closes = [value for value in closes if value is not None]
+    highs = [_number(row.get("high")) for row in recent]
+    lows = [_number(row.get("low")) for row in recent]
+    clean_highs = [value for value in highs if value is not None]
+    clean_lows = [value for value in lows if value is not None]
+    if len(closes) < 2 or not clean_highs or not clean_lows:
+        return {"available": False, "state": "趋势数据不足"}
+
+    slope_20d_pct = (closes[-1] / closes[0] - 1) * 100 if closes[0] else None
+    ma20 = smas.get(20)
+    ma50 = smas.get(50)
+    ma200 = smas.get(200)
+    distance_ma20 = _pct_from_level(current_price, ma20)
+    distance_ma50 = _pct_from_level(current_price, ma50)
+    distance_ma200 = _pct_from_level(current_price, ma200)
+
+    previous_highs = [_number(row.get("high")) for row in previous]
+    previous_lows = [_number(row.get("low")) for row in previous]
+    previous_highs = [value for value in previous_highs if value is not None]
+    previous_lows = [value for value in previous_lows if value is not None]
+    recent_high = max(clean_highs)
+    recent_low = min(clean_lows)
+    prior_high = max(previous_highs) if previous_highs else None
+    prior_low = min(previous_lows) if previous_lows else None
+
+    higher_high = bool(prior_high is not None and recent_high > prior_high)
+    higher_low = bool(prior_low is not None and recent_low > prior_low)
+    lower_high = bool(prior_high is not None and recent_high < prior_high)
+    lower_low = bool(prior_low is not None and recent_low < prior_low)
+
+    state = "震荡整理"
+    if ma20 and ma50 and current_price > ma20 > ma50 and (slope_20d_pct or 0) > 3:
+        state = "上升趋势"
+    elif ma20 and ma50 and current_price < ma20 < ma50 and (slope_20d_pct or 0) < -3:
+        state = "下降趋势"
+    elif higher_high and higher_low:
+        state = "上升通道"
+    elif lower_high and lower_low:
+        state = "下降通道"
+    elif ma20 and current_price < ma20:
+        state = "弱势修复"
+    elif ma20 and current_price > ma20:
+        state = "偏强整理"
+
+    return {
+        "available": True,
+        "state": state,
+        "slope_20d_pct": slope_20d_pct,
+        "distance_ma20_pct": distance_ma20,
+        "distance_ma50_pct": distance_ma50,
+        "distance_ma200_pct": distance_ma200,
+        "recent_high": recent_high,
+        "recent_low": recent_low,
+        "prior_high": prior_high,
+        "prior_low": prior_low,
+        "higher_high": higher_high,
+        "higher_low": higher_low,
+        "lower_high": lower_high,
+        "lower_low": lower_low,
+    }
+
+
+def _technical_interpretation(
+    *,
+    current_price: float | None,
+    smas: dict[int, float | None],
+    levels: dict[str, Any],
+    macd: dict[str, Any],
+    volume: dict[str, Any],
+    pullback: dict[str, float | None],
+    rsi_14: float | None,
+    indicator_votes: dict[str, Any],
+    candlestick: dict[str, Any],
+    turtle: dict[str, Any],
+    smc: dict[str, Any],
+    trend: dict[str, Any],
+    order_flow: dict[str, Any],
+) -> dict[str, Any]:
+    verdict = _technical_verdict(current_price, smas, levels, trend, indicator_votes)
+    highlights = [
+        _support_resistance_highlight(current_price, levels),
+        _trend_highlight(current_price, smas, trend),
+        _momentum_highlight(macd, indicator_votes, rsi_14, candlestick, turtle, smc),
+        _volume_highlight(volume, pullback),
+        _capital_highlight(order_flow),
+    ]
+    return {
+        "verdict": verdict,
+        "highlights": [item for item in highlights if item],
+    }
+
+
+def _technical_verdict(
+    current_price: float | None,
+    smas: dict[int, float | None],
+    levels: dict[str, Any],
+    trend: dict[str, Any],
+    indicator_votes: dict[str, Any],
+) -> str:
+    if current_price is None:
+        return "技术结论: 价格数据不足，无法形成判断。"
+    support = _level_price(levels.get("nearest_support"))
+    resistance = _level_price(levels.get("nearest_resistance"))
+    vote_total = _number(indicator_votes.get("total"))
+    trend_state = str(trend.get("state") or "趋势未知")
+
+    if levels.get("breakdown_20d"):
+        return "技术结论: 已跌破近20日支撑，短线结构转弱，优先观察下一个支撑是否承接。"
+    if levels.get("breakout_20d"):
+        return "技术结论: 已突破近20日阻力，关键在于放量延续和突破位回踩是否守住。"
+
+    support_gap = _distance_pct(current_price, support)
+    resistance_gap = _distance_pct(current_price, resistance)
+    ma20 = smas.get(20)
+    ma50 = smas.get(50)
+    if ma20 and ma50 and current_price < ma20 < ma50:
+        if support_gap is not None and support_gap <= 6:
+            return (
+                f"技术结论: {trend_state}，尚未破位，但距离最近支撑约 {support_gap:.1f}%；"
+                "反弹前先看支撑防守。"
+            )
+        return f"技术结论: {trend_state}，价格仍在 MA20/MA50 下方，趋势修复尚未完成。"
+    if vote_total is not None and vote_total >= 3:
+        return "技术结论: 多数技术指标偏多，但仍要用阻力突破和量能确认来验证。"
+    if vote_total is not None and vote_total <= -3:
+        return "技术结论: 多数技术指标偏空，反弹优先看上方阻力能否被有效收复。"
+    if resistance_gap is not None and resistance_gap <= 4:
+        return f"技术结论: 接近阻力位，距离上方压力约 {resistance_gap:.1f}%，需要突破确认。"
+    return f"技术结论: {trend_state}，暂未出现明确破位或有效突破，继续看关键价位。"
+
+
+def _support_resistance_highlight(current_price: float | None, levels: dict[str, Any]) -> str:
+    if current_price is None:
+        return ""
+    support = (
+        levels.get("nearest_support") if isinstance(levels.get("nearest_support"), dict) else {}
+    )
+    resistance = (
+        levels.get("nearest_resistance")
+        if isinstance(levels.get("nearest_resistance"), dict)
+        else {}
+    )
+    support_price = _level_price(support)
+    resistance_price = _level_price(resistance)
+    support_gap = _distance_pct(current_price, support_price)
+    resistance_gap = _distance_pct(current_price, resistance_price)
+    support_label = support.get("label") if isinstance(support, dict) else "支撑"
+    resistance_label = resistance.get("label") if isinstance(resistance, dict) else "阻力"
+    if levels.get("breakdown_20d"):
+        return f"破位: 收盘跌破 {_fmt_money(levels.get('prior_20d_low'))} 的20日支撑。"
+    if levels.get("breakout_20d"):
+        return f"突破: 收盘突破 {_fmt_money(levels.get('prior_20d_high'))} 的20日阻力。"
+    parts: list[str] = []
+    if support_price is not None and support_gap is not None:
+        parts.append(
+            f"支撑 {_fmt_money(support_price)}({support_label})，下方空间约 {support_gap:.1f}%"
+        )
+    if resistance_price is not None and resistance_gap is not None:
+        parts.append(
+            f"阻力 {_fmt_money(resistance_price)}({resistance_label})，"
+            f"上方空间约 {resistance_gap:.1f}%"
+        )
+    if not parts:
+        return ""
+    return "关键价位: " + "；".join(parts)
+
+
+def _trend_highlight(
+    current_price: float | None,
+    smas: dict[int, float | None],
+    trend: dict[str, Any],
+) -> str:
+    if current_price is None or not isinstance(trend, dict) or not trend.get("available"):
+        return ""
+    state = str(trend.get("state") or "趋势未知")
+    ma20_gap = _number(trend.get("distance_ma20_pct"))
+    ma50_gap = _number(trend.get("distance_ma50_pct"))
+    slope = _number(trend.get("slope_20d_pct"))
+    details: list[str] = [state]
+    if ma20_gap is not None:
+        details.append(f"距 MA20 {_fmt_pct(ma20_gap, signed=True)}")
+    if ma50_gap is not None:
+        details.append(f"距 MA50 {_fmt_pct(ma50_gap, signed=True)}")
+    if slope is not None:
+        details.append(f"20日收盘斜率 {_fmt_pct(slope, signed=True)}")
+    if trend.get("higher_high") and trend.get("higher_low"):
+        details.append("高低点同步抬升")
+    elif trend.get("lower_high") and trend.get("lower_low"):
+        details.append("高低点同步下移")
+    ma20 = smas.get(20)
+    ma50 = smas.get(50)
+    if ma20 and ma50 and current_price < ma20 < ma50:
+        details.append("反弹需先收复 MA20，再看 MA50")
+    elif ma20 and ma50 and current_price > ma20 > ma50:
+        details.append("上升趋势仍需守住 MA20")
+    return "趋势: " + "；".join(details)
+
+
+def _momentum_highlight(
+    macd: dict[str, Any],
+    indicator_votes: dict[str, Any],
+    rsi_14: float | None,
+    candlestick: dict[str, Any],
+    turtle: dict[str, Any],
+    smc: dict[str, Any],
+) -> str:
+    parts: list[str] = []
+    vote_total = _number(indicator_votes.get("total"))
+    if vote_total is not None:
+        parts.append(f"七指标 {vote_total:+.0f} ({indicator_votes.get('signal') or 'N/A'})")
+    parts.append(str(macd.get("state") or "MACD N/A"))
+    if rsi_14 is not None:
+        if rsi_14 <= 35:
+            parts.append(f"RSI {rsi_14:.1f} 接近超卖")
+        elif rsi_14 >= 65:
+            parts.append(f"RSI {rsi_14:.1f} 偏热")
+        else:
+            parts.append(f"RSI {rsi_14:.1f} 中性")
+    turtle_signals = turtle.get("signals") if isinstance(turtle, dict) else []
+    if isinstance(turtle_signals, list) and turtle_signals:
+        parts.append("海龟有突破/跌破信号")
+    candle_score = _number(candlestick.get("score")) if isinstance(candlestick, dict) else None
+    if candle_score is not None and abs(candle_score) >= 2:
+        parts.append(f"K线形态{candlestick.get('signal')}")
+    if isinstance(smc, dict) and smc.get("available"):
+        if smc.get("bos"):
+            parts.append(f"SMC {smc['bos'].get('label')}")
+        elif smc.get("fvg"):
+            parts.append(f"SMC {smc['fvg'].get('label')}未回补")
+    return "动能/结构: " + "；".join(parts)
+
+
+def _volume_highlight(volume: dict[str, Any], pullback: dict[str, float | None]) -> str:
+    if not isinstance(volume, dict):
+        return ""
+    ratio = _number(volume.get("ratio_20d"))
+    state = str(volume.get("state") or "量能未知")
+    price_volume = str(volume.get("price_volume") or "")
+    pullback_20 = _number(pullback.get("from_20d_high_pct")) if isinstance(pullback, dict) else None
+    parts = [state]
+    if ratio is not None:
+        parts.append(f"量比 {ratio:.2f}")
+    if price_volume and price_volume != "无明显量价信号":
+        parts.append(price_volume)
+    if pullback_20 is not None and pullback_20 <= -8:
+        parts.append(f"距20日高点回撤 {abs(pullback_20):.1f}%")
+    if ratio is not None and ratio < 0.7:
+        parts.append("反弹确认度不足")
+    elif ratio is not None and ratio >= 1.5:
+        parts.append("需要区分吸筹、派发或消息驱动")
+    return "量价: " + "；".join(parts)
+
+
+def _capital_highlight(order_flow: dict[str, Any]) -> str:
+    if not isinstance(order_flow, dict) or not order_flow.get("available"):
+        return ""
+    capital = _dict_or_empty(order_flow.get("capital"))
+    trades = _dict_or_empty(order_flow.get("trades"))
+    depth = _dict_or_empty(order_flow.get("depth"))
+    trade_stats = _dict_or_empty(order_flow.get("trade_stats"))
+    parts: list[str] = []
+    if capital.get("available"):
+        net_large = _number(capital.get("net_large"))
+        net_medium = _number(capital.get("net_medium"))
+        net_small = _number(capital.get("net_small"))
+        parts.append(
+            "大/中/小单 "
+            f"{_fmt_flow_amount(net_large)} / {_fmt_flow_amount(net_medium)} / "
+            f"{_fmt_flow_amount(net_small)}"
+        )
+        if (net_large or 0) > 0 and (net_small or 0) < 0:
+            parts.append("大单承接、小单流出")
+        elif (net_large or 0) < 0 and (net_small or 0) > 0:
+            parts.append("大单流出、小单接盘风险")
+    if trades.get("available"):
+        total = _number(trades.get("total_notional")) or 0.0
+        net_active = _number(trades.get("net_active_notional")) or 0.0
+        if total:
+            parts.append(f"逐笔主动净额占比 {net_active / total * 100:+.1f}%")
+    if depth.get("available"):
+        pressure = depth.get("pressure") or "均衡"
+        imbalance = _fmt_pct(depth.get("imbalance_pct"), signed=True)
+        parts.append(f"盘口{pressure}({imbalance})")
+    if trade_stats.get("available"):
+        parts.append(f"价格档主动买占比 {_fmt_pct(trade_stats.get('buy_ratio_pct'))}")
+    if not parts:
+        return ""
+    return "资金: " + "；".join(parts[:5])
+
+
+def _level_price(value: Any) -> float | None:
+    if isinstance(value, dict):
+        return _number(value.get("price"))
+    return _number(value)
+
+
+def _distance_pct(price: float, level: float | None) -> float | None:
+    if level is None or level <= 0:
+        return None
+    return abs(price / level - 1) * 100
+
+
 def _watch_points(
     *,
     current_price: float | None,
@@ -1832,6 +2405,7 @@ def _watch_points(
     indicator_votes: dict[str, Any],
     candlestick: dict[str, Any],
     turtle: dict[str, Any],
+    smc: dict[str, Any],
     order_flow: dict[str, Any],
     news: list[dict[str, Any]],
 ) -> list[str]:
@@ -1893,6 +2467,21 @@ def _watch_points(
     if isinstance(turtle_signals, list) and turtle_signals:
         points.append(f"海龟系统出现信号：{'; '.join(str(item) for item in turtle_signals[:2])}。")
 
+    if isinstance(smc, dict) and smc.get("available"):
+        if smc.get("bos"):
+            bos = smc["bos"]
+            points.append(
+                f"SMC 结构出现 {bos.get('label')}，关键位 {_fmt_money(bos.get('level'))}，"
+                f"{smc.get('bias') or '关注结构延续'}。"
+            )
+        elif smc.get("fvg"):
+            fvg = smc["fvg"]
+            filled = "已回补" if fvg.get("filled") else "未回补"
+            points.append(
+                f"SMC 近期有 {fvg.get('label')} {_fmt_money(fvg.get('low'))}"
+                f"~{_fmt_money(fvg.get('high'))}，{filled}，关注价格是否回到该区域。"
+            )
+
     candle_signal = str(candlestick.get("signal") or "") if isinstance(candlestick, dict) else ""
     candle_score = _number(candlestick.get("score")) if isinstance(candlestick, dict) else None
     if candle_score is not None and abs(candle_score) >= 2:
@@ -1911,7 +2500,7 @@ def _append_order_flow_watch_points(points: list[str], value: dict[str, Any]) ->
     if not isinstance(value, dict) or not value.get("available"):
         return
 
-    capital = value.get("capital") if isinstance(value.get("capital"), dict) else {}
+    capital = _dict_or_empty(value.get("capital"))
     if capital.get("available"):
         net_large = _number(capital.get("net_large"))
         if net_large is not None and net_large > 0:
@@ -1919,7 +2508,7 @@ def _append_order_flow_watch_points(points: list[str], value: dict[str, Any]) ->
         elif net_large is not None and net_large < 0:
             points.append("Longbridge 大单资金净流出，反弹时要警惕上方抛压和冲高回落。")
 
-    trades = value.get("trades") if isinstance(value.get("trades"), dict) else {}
+    trades = _dict_or_empty(value.get("trades"))
     if trades.get("available"):
         total = _number(trades.get("total_notional")) or 0.0
         net_active = _number(trades.get("net_active_notional")) or 0.0
@@ -1931,14 +2520,14 @@ def _append_order_flow_watch_points(points: list[str], value: dict[str, Any]) ->
         if isinstance(large_trades, list) and large_trades:
             points.append("出现大额逐笔成交，需结合成交方向和后续价格反应判断是否为吸筹或派发。")
 
-    depth = value.get("depth") if isinstance(value.get("depth"), dict) else {}
+    depth = _dict_or_empty(value.get("depth"))
     imbalance = _number(depth.get("imbalance_pct")) if depth.get("available") else None
     if imbalance is not None and imbalance >= 30:
         points.append("当前盘口买盘明显厚于卖盘，但要观察是否真实成交而非挂单撤单。")
     elif imbalance is not None and imbalance <= -30:
         points.append("当前盘口卖盘明显厚于买盘，短线突破前需要先消化上方挂单。")
 
-    short_trades = value.get("short_trades") if isinstance(value.get("short_trades"), dict) else {}
+    short_trades = _dict_or_empty(value.get("short_trades"))
     short_rate = (
         _number(short_trades.get("short_rate_pct")) if short_trades.get("available") else None
     )
@@ -2087,6 +2676,16 @@ def _number(value: Any) -> float | None:
     return number
 
 
+def _dict_or_empty(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _dict_list_or_empty(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
 def _format_daily_snapshot(value: Any) -> str:
     if not isinstance(value, dict):
         return "最新交易日: N/A"
@@ -2153,25 +2752,23 @@ def _format_order_flow_snapshot(value: Any) -> str:
         return "资金/大单: N/A"
 
     parts: list[str] = []
-    capital = value.get("capital") if isinstance(value.get("capital"), dict) else {}
+    capital = _dict_or_empty(value.get("capital"))
     if capital.get("available"):
         parts.append(
             f"资金{capital.get('direction') or ''} {_fmt_flow_amount(capital.get('net_total'))}"
             f"，大单 {_fmt_flow_amount(capital.get('net_large'))}"
         )
 
-    capital_flow = value.get("capital_flow") if isinstance(value.get("capital_flow"), dict) else {}
+    capital_flow = _dict_or_empty(value.get("capital_flow"))
     if capital_flow.get("available"):
         parts.append(
             f"资金流曲线{capital_flow.get('trend') or ''}，"
             f"最新 {_fmt_flow_amount(capital_flow.get('latest_inflow'))}"
         )
 
-    trades = value.get("trades") if isinstance(value.get("trades"), dict) else {}
+    trades = _dict_or_empty(value.get("trades"))
     if trades.get("available"):
-        largest = (
-            trades.get("largest_trade") if isinstance(trades.get("largest_trade"), dict) else {}
-        )
+        largest = _dict_or_empty(trades.get("largest_trade"))
         largest_text = (
             f"，最大{largest.get('direction') or 'Neutral'} "
             f"{_fmt_big_money(largest.get('notional'))}@{_fmt_money(largest.get('price'))}"
@@ -2182,7 +2779,7 @@ def _format_order_flow_snapshot(value: Any) -> str:
             f"逐笔主动净额 {_fmt_big_money(trades.get('net_active_notional'))}{largest_text}"
         )
 
-    depth = value.get("depth") if isinstance(value.get("depth"), dict) else {}
+    depth = _dict_or_empty(value.get("depth"))
     if depth.get("available"):
         parts.append(
             f"盘口{depth.get('pressure') or '均衡'} "
@@ -2191,14 +2788,14 @@ def _format_order_flow_snapshot(value: Any) -> str:
             f"spread {_fmt_money(depth.get('spread'))}"
         )
 
-    trade_stats = value.get("trade_stats") if isinstance(value.get("trade_stats"), dict) else {}
+    trade_stats = _dict_or_empty(value.get("trade_stats"))
     if trade_stats.get("available"):
         parts.append(
             f"价格档净买 {_fmt_big_money(trade_stats.get('net_buy_amount'))}，"
             f"主动买占比 {_fmt_pct(trade_stats.get('buy_ratio_pct'))}"
         )
 
-    short_trades = value.get("short_trades") if isinstance(value.get("short_trades"), dict) else {}
+    short_trades = _dict_or_empty(value.get("short_trades"))
     if short_trades.get("available"):
         parts.append(f"做空成交占比 {_fmt_pct(short_trades.get('short_rate_pct'))}")
 
@@ -2253,6 +2850,49 @@ def _format_turtle(value: Any) -> str:
     return f"海龟突破: N值 {n_text} | {signal_text}"
 
 
+def _format_smc(value: Any) -> str:
+    if not isinstance(value, dict) or not value.get("available"):
+        return "SMC结构: N/A"
+    parts = [str(value.get("signal") or "结构中性")]
+    bos = value.get("bos") if isinstance(value.get("bos"), dict) else None
+    choch = value.get("choch") if isinstance(value.get("choch"), dict) else None
+    fvg = value.get("fvg") if isinstance(value.get("fvg"), dict) else None
+    order_block = value.get("order_block") if isinstance(value.get("order_block"), dict) else None
+    liquidity = value.get("liquidity") if isinstance(value.get("liquidity"), dict) else {}
+    if choch:
+        parts.append(f"{choch.get('label')} @ {_fmt_money(choch.get('level'))}")
+    elif bos:
+        parts.append(f"{bos.get('label')} @ {_fmt_money(bos.get('level'))}")
+    if fvg:
+        filled = "已回补" if fvg.get("filled") else "未回补"
+        parts.append(
+            f"{fvg.get('label')} {_fmt_money(fvg.get('low'))}~{_fmt_money(fvg.get('high'))}"
+            f" {filled}"
+        )
+    if order_block:
+        parts.append(
+            f"{order_block.get('label')} {_fmt_money(order_block.get('low'))}"
+            f"~{_fmt_money(order_block.get('high'))}"
+        )
+    if isinstance(liquidity, dict):
+        parts.append(
+            f"流动性 高点 {_fmt_money(liquidity.get('buy_side'))} / "
+            f"低点 {_fmt_money(liquidity.get('sell_side'))}"
+        )
+    return "SMC结构: " + " | ".join(parts[:5])
+
+
+def _format_methodology(value: Any) -> str:
+    if not isinstance(value, dict):
+        return "方法参考: Longbridge Skill longbridge-technical"
+    return (
+        "方法参考: "
+        f"{value.get('source') or 'Longbridge Skill'} "
+        f"{value.get('skill') or 'longbridge-technical'} "
+        "(七指标投票/K线形态/海龟ATR突破/SMC结构)"
+    )
+
+
 def _fmt_money(value: Any) -> str:
     number = _number(value)
     return f"${number:.2f}" if number is not None else "N/A"
@@ -2305,6 +2945,52 @@ def _format_level(value: Any) -> str:
     if not isinstance(value, dict):
         return "N/A"
     return f"{_fmt_money(value.get('price'))} ({value.get('label') or 'level'})"
+
+
+def _format_interpretation_verdict(value: Any) -> str:
+    if not isinstance(value, dict):
+        return "技术结论: N/A"
+    verdict = str(value.get("verdict") or "").strip()
+    return verdict or "技术结论: N/A"
+
+
+def _format_interpretation_highlights(value: Any) -> list[str]:
+    if not isinstance(value, dict):
+        return []
+    highlights = value.get("highlights")
+    if not isinstance(highlights, list) or not highlights:
+        return []
+    lines = ["重点解读:"]
+    for item in highlights[:5]:
+        text = str(item or "").strip()
+        if text:
+            lines.append(f"- {text}")
+    return lines if len(lines) > 1 else []
+
+
+def _format_trend_snapshot(value: Any) -> str:
+    if not isinstance(value, dict) or not value.get("available"):
+        return "趋势: N/A"
+
+    parts = [str(value.get("state") or "趋势未知")]
+    slope = _number(value.get("slope_20d_pct"))
+    ma20_gap = _number(value.get("distance_ma20_pct"))
+    ma50_gap = _number(value.get("distance_ma50_pct"))
+    ma200_gap = _number(value.get("distance_ma200_pct"))
+    if slope is not None:
+        parts.append(f"20日斜率 {_fmt_pct(slope, signed=True)}")
+    if ma20_gap is not None:
+        parts.append(f"距MA20 {_fmt_pct(ma20_gap, signed=True)}")
+    if ma50_gap is not None:
+        parts.append(f"距MA50 {_fmt_pct(ma50_gap, signed=True)}")
+    if ma200_gap is not None:
+        parts.append(f"距MA200 {_fmt_pct(ma200_gap, signed=True)}")
+    if value.get("higher_high") and value.get("higher_low"):
+        parts.append("高低点同步抬升")
+    elif value.get("lower_high") and value.get("lower_low"):
+        parts.append("高低点同步下移")
+
+    return "趋势: " + " | ".join(parts[:6])
 
 
 def _order_flow_note() -> str:

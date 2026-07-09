@@ -252,6 +252,14 @@ async def technical_watch_report(chat_id: str = "") -> str:
 
 
 @mcp.tool()
+async def longbridge_query(args: str) -> str:
+    """调用 Longbridge Terminal 只读 JSON 数据命令；例如: kline RKLB.US --period day。"""
+    from server.stock.longbridge import run_longbridge_cli_json
+
+    return json.dumps(await run_longbridge_cli_json(args), ensure_ascii=False, default=str)
+
+
+@mcp.tool()
 async def market_movers_status() -> str:
     """查看 Longbridge 异动监控配置和启用状态。"""
     from server.alerts.market_movers import get_market_mover_status_payload
