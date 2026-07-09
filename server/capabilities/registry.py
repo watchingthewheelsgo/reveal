@@ -13,6 +13,7 @@ ServiceKind = Literal["mcp", "external_api", "llm", "bot", "database", "builtin"
 
 BUILTIN_AGENT_TOOLS = ["WebSearch", "WebFetch"]
 DISALLOWED_LOCAL_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep"]
+ALWAYS_ENABLED_CAPABILITIES = frozenset({"system.help"})
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,12 @@ EXTERNAL_SERVICES: tuple[ExternalServiceSpec, ...] = (
         config_keys=("LONGBRIDGE_ENABLED", "LONGBRIDGE_OAUTH_TOKEN_PATH"),
     ),
     ExternalServiceSpec(
+        id="market.nasdaq",
+        title="Nasdaq public market data",
+        kind="external_api",
+        description="无密钥历史日线 fallback，用于补全技术指标所需 OHLCV。",
+    ),
+    ExternalServiceSpec(
         id="sec.edgar",
         title="SEC EDGAR APIs",
         kind="external_api",
@@ -172,7 +179,9 @@ EXTERNAL_SERVICES: tuple[ExternalServiceSpec, ...] = (
             "TWITTER_MONITOR_INTERVAL",
             "REDDIT_MONITOR_INTERVAL",
             "DAILY_BRIEFING_TIME",
+            "TECHNICAL_WATCH_ANALYSIS_TIME",
             "TWITTER_DIGEST_TIME",
+            "OPPORTUNITY_BRIEF_INTERVAL_SECONDS",
         ),
     ),
 )
@@ -253,6 +262,58 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         agent_tools=("mcp__reveal__technical_analysis",),
         external_services=("market.yfinance", "mcp.reveal"),
         usage="自然语言: 看一下 NVDA 技术指标",
+    ),
+    CapabilitySpec(
+        id="stock.technical_watch",
+        title="关注股票盘后技术分析",
+        kind="workflow",
+        group="股票",
+        description=(
+            "维护当前会话的技术分析关注列表；每天盘后按关注股票生成量价、均线、"
+            "MACD、支撑/阻力、回撤和公司当日新闻报告。"
+        ),
+        slash_commands=("ta",),
+        natural_examples=(
+            "把 NVDA 加入技术分析关注列表",
+            "移除 MRVL 技术分析关注",
+            "查看技术分析关注列表",
+            "现在生成关注股票技术分析",
+        ),
+        agent_tools=(
+            "mcp__reveal__technical_watch_list",
+            "mcp__reveal__technical_watch_add",
+            "mcp__reveal__technical_watch_remove",
+            "mcp__reveal__technical_watch_report",
+        ),
+        external_services=(
+            "database.app",
+            "market.finnhub",
+            "market.longbridge",
+            "market.nasdaq",
+            "market.yfinance",
+            "scheduler.apscheduler",
+            "mcp.reveal",
+        ),
+        usage="/ta list|add TICKER|del TICKER|run",
+        side_effects="add/remove 会更新当前会话的盘后技术分析关注列表；后台每天盘后推送报告。",
+        notes="大单/机构动向只有在接入逐笔或 Level 2 数据后才可直接判断；当前仅做量价推断。",
+    ),
+    CapabilitySpec(
+        id="stock.verified_snapshot",
+        title="研究行情证据包",
+        kind="tool",
+        group="股票",
+        description="为研究 Agent 一次性提供报价、技术面、近期新闻、历史研究和持仓命中。",
+        natural_examples=("给 NVDA 做研究证据包", "研究 TSLA 前先拿行情快照"),
+        required_args=("ticker",),
+        agent_tools=("mcp__reveal__verified_market_snapshot",),
+        external_services=(
+            "market.finnhub",
+            "market.yfinance",
+            "database.app",
+            "mcp.reveal",
+        ),
+        usage="Agent 研究涉及 ticker 时优先调用。",
     ),
     CapabilitySpec(
         id="stock.news",
@@ -541,11 +602,45 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         external_services=("market.finnhub", "market.yfinance", "database.app", "mcp.reveal"),
         usage="自动每日执行；也可自然语言请求市场简报。",
     ),
+    CapabilitySpec(
+        id="briefing.opportunity",
+        title="机会简报",
+        kind="workflow",
+        group="股票",
+        description=(
+            "每小时聚合社交消息、Reddit/Twitter 观点、Longbridge 异动和技术面上下文，"
+            "产出人工审核用的候选交易机会板。"
+        ),
+        slash_commands=("opportunities",),
+        natural_examples=("机会简报", "过去一小时有没有值得关注的机会", "看看最近有什么交易信号"),
+        agent_tools=("mcp__reveal__opportunity_brief",),
+        external_services=(
+            "database.app",
+            "market.finnhub",
+            "market.yfinance",
+            "market.longbridge",
+            "mcp.reveal",
+        ),
+        usage="/opportunities [lookback_minutes]；后台默认每小时执行。",
+        side_effects="只生成候选和提醒，不写入交易记录，不代表买卖指令。",
+    ),
 )
 
 
-def list_capabilities() -> tuple[CapabilitySpec, ...]:
-    return CAPABILITIES
+def list_capabilities(*, include_disabled: bool = False) -> tuple[CapabilitySpec, ...]:
+    if include_disabled:
+        return CAPABILITIES
+    return tuple(cap for cap in CAPABILITIES if is_capability_enabled(cap.id))
+
+
+def is_capability_enabled(capability_id: str) -> bool:
+    normalized = _normalize_capability_id(capability_id)
+    if normalized in ALWAYS_ENABLED_CAPABILITIES:
+        return True
+    enabled, disabled = _configured_capability_sets()
+    if enabled and normalized not in enabled:
+        return False
+    return normalized not in disabled
 
 
 def list_external_services() -> tuple[ExternalServiceSpec, ...]:
@@ -553,7 +648,7 @@ def list_external_services() -> tuple[ExternalServiceSpec, ...]:
 
 
 def agent_mcp_tool_names() -> list[str]:
-    return [tool for cap in CAPABILITIES for tool in cap.agent_tools]
+    return [tool for cap in list_capabilities() for tool in cap.agent_tools]
 
 
 def agent_allowed_tools() -> list[str]:
@@ -611,7 +706,7 @@ def format_agent_tool_catalog(
     allowed_tool_set = set(allowed_tools or [])
     lines = [
         "Reveal system capabilities:",
-        "- 你知道所有 capability；只有 Agent MCP / built-in tools 里的名称可以真实调用。",
+        "- 你只知道当前启用的 capability；只有 Agent MCP / built-in tools 里的名称可以真实调用。",
         "- 常用能力也有 slash command；如果用户要快速执行，可以建议或解释对应命令。",
         "- 带 side effects 的能力只有在用户明确表达意图时执行；"
         "交易写入类能力不要通过 Agent 工具擅自执行；持仓关注标记不是交易，但也必须用户明确要求。",
@@ -625,7 +720,7 @@ def format_agent_tool_catalog(
     if allowed_tool_set and not ({"WebSearch", "WebFetch"} & allowed_tool_set):
         lines.append("- 当前 Agent runtime 未启用 built-in web tools。")
     lines.extend(["", "Reveal MCP tools and capabilities:"])
-    for cap in CAPABILITIES:
+    for cap in list_capabilities():
         if allowed_tool_set and cap.agent_tools and not (set(cap.agent_tools) & allowed_tool_set):
             continue
         if allowed_tool_set and not cap.agent_tools and not cap.slash_commands:
@@ -647,8 +742,21 @@ def format_agent_tool_catalog(
 
 def _group_capabilities(include_system_help: bool) -> dict[str, list[CapabilitySpec]]:
     grouped: dict[str, list[CapabilitySpec]] = {}
-    for cap in CAPABILITIES:
+    for cap in list_capabilities():
         if not include_system_help and cap.id == "system.help":
             continue
         grouped.setdefault(cap.group, []).append(cap)
     return grouped
+
+
+def _configured_capability_sets() -> tuple[set[str], set[str]]:
+    from config.settings import get_settings
+
+    settings = get_settings()
+    enabled = {_normalize_capability_id(item) for item in settings.enabled_capabilities}
+    disabled = {_normalize_capability_id(item) for item in settings.disabled_capabilities}
+    return enabled, disabled
+
+
+def _normalize_capability_id(value: str) -> str:
+    return value.strip().lower()

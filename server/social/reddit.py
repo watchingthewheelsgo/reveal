@@ -203,7 +203,10 @@ async def check_subreddit_and_notify(
 
     if adapter and posts_to_push and push_notifications:
         pushed_posts = await push_relevant_tweet_cards(
-            posts_to_push, adapter, llm_processor=llm_processor
+            posts_to_push,
+            adapter,
+            llm_processor=llm_processor,
+            realtime_only=True,
         )
         await mark_tweet_posts_pushed(pushed_posts)
     elif adapter and notify_no_updates and not posts_to_push:
@@ -253,7 +256,10 @@ async def run_reddit_monitor(
     pushed_posts: list[SocialPost] = []
     if adapter and candidates:
         pushed_posts = await push_relevant_tweet_cards(
-            candidates, adapter, llm_processor=llm_processor
+            candidates,
+            adapter,
+            llm_processor=llm_processor,
+            realtime_only=True,
         )
         await mark_tweet_posts_pushed(pushed_posts)
 

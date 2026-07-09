@@ -5,7 +5,6 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-import yfinance as yf
 from loguru import logger
 
 from config.settings import get_settings
@@ -66,19 +65,54 @@ async def fetch_quote_finnhub(ticker: str) -> dict | None:
         return None
 
 
-async def fetch_stock_data(ticker: str, period: str = "6mo") -> dict | None:
+async def fetch_stock_data(
+    ticker: str,
+    period: str = "6mo",
+    *,
+    allow_yfinance_fallback: bool | None = None,
+    require_history: bool = False,
+) -> dict | None:
     """Fetch quote and historical indicators for a ticker.
 
     Finnhub is the primary provider when configured. yfinance is only used as a
     local fallback when Finnhub credentials are absent.
     """
     settings = get_settings()
+    allow_fallback = (
+        settings.market_data_allow_yfinance_fallback
+        if allow_yfinance_fallback is None
+        else allow_yfinance_fallback
+    )
     if settings.is_finnhub_configured():
         data = await _fetch_stock_data_finnhub(ticker, period)
-        if data:
+        if data and (not require_history or _has_usable_history(data)):
             return data
-        logger.debug("Finnhub stock data unavailable for {}, not falling back to yfinance", ticker)
+        if allow_fallback:
+            longbridge_data = await _fetch_stock_data_longbridge(ticker, period)
+            if longbridge_data:
+                return _merge_stock_data(data, longbridge_data) if data else longbridge_data
+            nasdaq_data = await _fetch_stock_data_nasdaq(ticker, period)
+            if nasdaq_data:
+                return _merge_stock_data(data, nasdaq_data) if data else nasdaq_data
+            logger.warning(
+                "Finnhub stock data unavailable for {}, falling back to yfinance",
+                ticker,
+            )
+            fallback = await asyncio.to_thread(_fetch_stock_data_sync, ticker, period)
+            if fallback:
+                return _merge_stock_data(data, fallback) if data else fallback
+            return data
+        logger.debug("Finnhub stock data unavailable for {}, yfinance fallback disabled", ticker)
         return None
+    if not allow_fallback:
+        logger.debug("Finnhub not configured for {}, yfinance fallback disabled", ticker)
+        return None
+    longbridge_data = await _fetch_stock_data_longbridge(ticker, period)
+    if longbridge_data:
+        return longbridge_data
+    nasdaq_data = await _fetch_stock_data_nasdaq(ticker, period)
+    if nasdaq_data:
+        return nasdaq_data
     return await asyncio.to_thread(_fetch_stock_data_sync, ticker, period)
 
 
@@ -120,6 +154,7 @@ async def _fetch_stock_data_finnhub(ticker: str, period: str = "6mo") -> dict | 
 
         closes = _float_list(candles.get("c")) if isinstance(candles, dict) else []
         volumes = _float_list(candles.get("v")) if isinstance(candles, dict) else []
+        history = _history_from_finnhub_candles(candles) if isinstance(candles, dict) else []
         if not closes and not quote:
             return None
 
@@ -176,6 +211,7 @@ async def _fetch_stock_data_finnhub(ticker: str, period: str = "6mo") -> dict | 
             "sma_50": _calc_sma(closes, 50),
             "sma_200": _calc_sma(closes, 200),
             "beta": _first_metric(metrics, "beta"),
+            "history": history,
             "source": "finnhub",
         }
     except Exception:
@@ -185,6 +221,8 @@ async def _fetch_stock_data_finnhub(ticker: str, period: str = "6mo") -> dict | 
 
 def _fetch_stock_data_sync(ticker: str, period: str = "6mo") -> dict | None:
     try:
+        import yfinance as yf
+
         stock = yf.Ticker(ticker)
         hist = stock.history(period=period)
         if hist.empty:
@@ -196,6 +234,7 @@ def _fetch_stock_data_sync(ticker: str, period: str = "6mo") -> dict | None:
         close_series = cast(Any, hist["Close"])
         volume_series = cast(Any, hist["Volume"])
         avg_volume = volume_series.mean()
+        history = _history_from_yfinance_history(hist)
 
         return {
             "ticker": ticker,
@@ -219,9 +258,140 @@ def _fetch_stock_data_sync(ticker: str, period: str = "6mo") -> dict | None:
             "sma_50": close_series.rolling(50).mean().iloc[-1],
             "sma_200": close_series.rolling(200).mean().iloc[-1] if len(hist) >= 200 else None,
             "beta": info.get("beta"),
+            "history": history,
+            "source": "yfinance",
         }
     except Exception:
         logger.exception("yfinance stock data fetch failed for {}", ticker)
+        return None
+
+
+async def _fetch_stock_data_longbridge(ticker: str, period: str = "6mo") -> dict | None:
+    settings = get_settings()
+    if not settings.is_longbridge_kline_configured():
+        return None
+    try:
+        from server.stock.longbridge import fetch_candlesticks
+
+        payload = await fetch_candlesticks(
+            ticker,
+            period="day",
+            count=_period_candle_count(period),
+            market=settings.longbridge_movers_market,
+        )
+        history = _history_from_longbridge_payload(payload)
+        closes = [row["close"] for row in history]
+        volumes = [row["volume"] for row in history]
+        if len(closes) < 2:
+            return None
+
+        latest_close = closes[-1]
+        prev_close = closes[-2]
+        latest_volume = volumes[-1] if volumes else 0.0
+        avg_volume = sum(volumes) / len(volumes) if volumes else 0.0
+        return {
+            "ticker": ticker,
+            "name": ticker,
+            "sector": "Unknown",
+            "industry": "Unknown",
+            "market_cap": None,
+            "pe_ratio": None,
+            "peg_ratio": None,
+            "revenue_growth": None,
+            "current_price": latest_close,
+            "prev_close": prev_close,
+            "change_pct": (latest_close / prev_close - 1) * 100 if prev_close else 0.0,
+            "volume": latest_volume,
+            "avg_volume": avg_volume,
+            "volume_ratio": latest_volume / avg_volume if avg_volume > 0 else 1.0,
+            "high_52w": max(row["high"] for row in history if row["high"] > 0),
+            "low_52w": min(row["low"] for row in history if row["low"] > 0),
+            "rsi_14": _calc_rsi_values(closes, 14),
+            "sma_20": _calc_sma(closes, 20),
+            "sma_50": _calc_sma(closes, 50),
+            "sma_200": _calc_sma(closes, 200),
+            "beta": None,
+            "history": history,
+            "source": "longbridge",
+        }
+    except Exception:
+        logger.debug("Longbridge stock history unavailable for {}", ticker, exc_info=True)
+        return None
+
+
+async def _fetch_stock_data_nasdaq(ticker: str, period: str = "6mo") -> dict | None:
+    try:
+        import httpx
+
+        now = datetime.now(UTC)
+        from_date = (now - _period_delta(period)).date().isoformat()
+        to_date = now.date().isoformat()
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.get(
+                f"https://api.nasdaq.com/api/quote/{ticker}/historical",
+                params={
+                    "assetclass": "stocks",
+                    "fromdate": from_date,
+                    "todate": to_date,
+                    "limit": 9999,
+                },
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+                    ),
+                    "Accept": "application/json",
+                },
+            )
+        if response.status_code != 200:
+            logger.debug(
+                "Nasdaq history fetch failed for {}: HTTP {}",
+                ticker,
+                response.status_code,
+            )
+            return None
+        payload = response.json()
+        rows = (
+            payload.get("data", {}).get("tradesTable", {}).get("rows", [])
+            if isinstance(payload, dict)
+            else []
+        )
+        history = _history_from_nasdaq_rows(rows)
+        closes = [row["close"] for row in history]
+        volumes = [row["volume"] for row in history]
+        if len(closes) < 2:
+            return None
+        latest_close = closes[-1]
+        prev_close = closes[-2]
+        latest_volume = volumes[-1] if volumes else 0.0
+        avg_volume = sum(volumes) / len(volumes) if volumes else 0.0
+        return {
+            "ticker": ticker,
+            "name": ticker,
+            "sector": "Unknown",
+            "industry": "Unknown",
+            "market_cap": None,
+            "pe_ratio": None,
+            "peg_ratio": None,
+            "revenue_growth": None,
+            "current_price": latest_close,
+            "prev_close": prev_close,
+            "change_pct": (latest_close / prev_close - 1) * 100 if prev_close else 0.0,
+            "volume": latest_volume,
+            "avg_volume": avg_volume,
+            "volume_ratio": latest_volume / avg_volume if avg_volume > 0 else 1.0,
+            "high_52w": max(row["high"] for row in history if row["high"] > 0),
+            "low_52w": min(row["low"] for row in history if row["low"] > 0),
+            "rsi_14": _calc_rsi_values(closes, 14),
+            "sma_20": _calc_sma(closes, 20),
+            "sma_50": _calc_sma(closes, 50),
+            "sma_200": _calc_sma(closes, 200),
+            "beta": None,
+            "history": history,
+            "source": "nasdaq",
+        }
+    except Exception:
+        logger.debug("Nasdaq stock history unavailable for {}", ticker, exc_info=True)
         return None
 
 
@@ -250,16 +420,19 @@ async def fetch_news(ticker: str, limit: int = 20) -> list[dict]:
             )
             if resp.status_code == 200:
                 articles = resp.json()[:limit]
-                return [
-                    {
-                        "headline": a.get("headline", ""),
-                        "summary": a.get("summary", ""),
-                        "source": a.get("source", ""),
-                        "url": a.get("url", ""),
-                        "datetime": datetime.fromtimestamp(a.get("datetime", 0)).isoformat(),
-                    }
-                    for a in articles
-                ]
+                results = []
+                for article in articles:
+                    timestamp = article.get("datetime") or 0
+                    results.append(
+                        {
+                            "headline": article.get("headline", ""),
+                            "summary": article.get("summary", ""),
+                            "source": article.get("source", ""),
+                            "url": article.get("url", ""),
+                            "datetime": datetime.fromtimestamp(timestamp, UTC).isoformat(),
+                        }
+                    )
+                return results
             logger.error("Finnhub news fetch failed for {}: HTTP {}", ticker, resp.status_code)
             return []
     except Exception:
@@ -274,6 +447,8 @@ async def fetch_spy_return(start_date: str) -> float | None:
         result = await _fetch_return_finnhub("SPY", start_date)
         if result is not None:
             return result
+    if not settings.market_data_allow_yfinance_fallback:
+        return None
     return await asyncio.to_thread(_fetch_spy_return_sync, start_date)
 
 
@@ -308,6 +483,8 @@ async def _fetch_return_finnhub(ticker: str, start_date: str) -> float | None:
 
 def _fetch_spy_return_sync(start_date: str) -> float | None:
     try:
+        import yfinance as yf
+
         spy = yf.Ticker("SPY")
         hist = spy.history(start=start_date)
         if hist.empty or len(hist) < 2:
@@ -324,11 +501,15 @@ async def get_current_price(ticker: str) -> float | None:
     quote = await fetch_quote_finnhub(ticker)
     if quote:
         return float(quote["price"])
+    if not get_settings().market_data_allow_yfinance_fallback:
+        return None
     return await asyncio.to_thread(_get_current_price_sync, ticker)
 
 
 def _get_current_price_sync(ticker: str) -> float | None:
     try:
+        import yfinance as yf
+
         stock = yf.Ticker(ticker)
         info = stock.fast_info
         return info.get("lastPrice") or info.get("regularMarketPreviousClose")
@@ -360,6 +541,56 @@ def _period_delta(period: str) -> timedelta:
     return timedelta(days=186)
 
 
+def _period_candle_count(period: str) -> int:
+    days = max(_period_delta(period).days, 1)
+    return max(min(int(days / 7 * 5) + 10, 520), 5)
+
+
+def _has_usable_history(data: dict[str, Any], minimum_rows: int = 35) -> bool:
+    history = data.get("history")
+    return isinstance(history, list) and len(history) >= minimum_rows
+
+
+def _merge_stock_data(
+    primary: dict[str, Any] | None,
+    history_source: dict[str, Any],
+) -> dict[str, Any]:
+    if not primary:
+        return history_source
+    merged = dict(primary)
+    price_fields = {"current_price", "prev_close", "change_pct"}
+    history_fields = {
+        "volume",
+        "avg_volume",
+        "volume_ratio",
+        "high_52w",
+        "low_52w",
+        "rsi_14",
+        "sma_20",
+        "sma_50",
+        "sma_200",
+        "history",
+    }
+    for key in price_fields:
+        if merged.get(key) in {None, "", 0}:
+            value = history_source.get(key)
+            if value is not None and value != "":
+                merged[key] = value
+    for key in history_fields:
+        value = history_source.get(key)
+        if value is not None and value != "":
+            merged[key] = value
+    primary_source = str(primary.get("source") or "primary")
+    fallback_source = str(history_source.get("source") or "history")
+    merged["source"] = (
+        primary_source
+        if primary_source == fallback_source
+        else f"{primary_source}+{fallback_source}"
+    )
+    merged["history_source"] = fallback_source
+    return merged
+
+
 def _float_list(value: Any) -> list[float]:
     if not isinstance(value, list):
         return []
@@ -370,6 +601,166 @@ def _float_list(value: Any) -> list[float]:
         except (TypeError, ValueError):
             continue
     return result
+
+
+def _history_from_finnhub_candles(candles: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_timestamps = candles.get("t")
+    timestamps: list[Any] = raw_timestamps if isinstance(raw_timestamps, list) else []
+    opens = _float_list(candles.get("o"))
+    highs = _float_list(candles.get("h"))
+    lows = _float_list(candles.get("l"))
+    closes = _float_list(candles.get("c"))
+    volumes = _float_list(candles.get("v"))
+    length = min(len(timestamps), len(closes))
+    rows: list[dict[str, Any]] = []
+    for index in range(length):
+        close = closes[index]
+        rows.append(
+            {
+                "date": datetime.fromtimestamp(int(timestamps[index]), UTC).date().isoformat(),
+                "open": opens[index] if index < len(opens) else close,
+                "high": highs[index] if index < len(highs) else close,
+                "low": lows[index] if index < len(lows) else close,
+                "close": close,
+                "volume": volumes[index] if index < len(volumes) else 0.0,
+            }
+        )
+    return rows
+
+
+def _history_from_yfinance_history(history: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for index, row in history.iterrows():
+        try:
+            timestamp = index.to_pydatetime()
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.astimezone(UTC)
+            date_text = timestamp.date().isoformat()
+        except Exception:
+            date_text = str(index)[:10]
+        rows.append(
+            {
+                "date": date_text,
+                "open": _float_or_zero(row.get("Open")),
+                "high": _float_or_zero(row.get("High")),
+                "low": _float_or_zero(row.get("Low")),
+                "close": _float_or_zero(row.get("Close")),
+                "volume": _float_or_zero(row.get("Volume")),
+            }
+        )
+    return rows
+
+
+def _history_from_nasdaq_rows(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, list):
+        return []
+    history: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        close = _parse_market_number(row.get("close"))
+        if close is None or close <= 0:
+            continue
+        history.append(
+            {
+                "date": _nasdaq_date(row.get("date")),
+                "open": _parse_market_number(row.get("open")) or close,
+                "high": _parse_market_number(row.get("high")) or close,
+                "low": _parse_market_number(row.get("low")) or close,
+                "close": close,
+                "volume": _parse_market_number(row.get("volume")) or 0.0,
+            }
+        )
+    return sorted(history, key=lambda item: str(item["date"]))
+
+
+def _history_from_longbridge_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_items = _longbridge_candlestick_items(payload)
+    rows: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        close = _first_float(item, "close", "last_done", "price")
+        if close is None or close <= 0:
+            continue
+        rows.append(
+            {
+                "date": _longbridge_date_text(item),
+                "open": _first_float(item, "open") or close,
+                "high": _first_float(item, "high") or close,
+                "low": _first_float(item, "low") or close,
+                "close": close,
+                "volume": _first_float(item, "volume", "turnover_volume") or 0.0,
+            }
+        )
+    return sorted(rows, key=lambda row: str(row["date"]))
+
+
+def _nasdaq_date(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return text[:10]
+
+
+def _parse_market_number(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip().replace("$", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _longbridge_candlestick_items(payload: dict[str, Any]) -> list[Any]:
+    for key in ("candlesticks", "list", "items", "data"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            nested = _longbridge_candlestick_items(value)
+            if nested:
+                return nested
+    return []
+
+
+def _longbridge_date_text(item: dict[str, Any]) -> str:
+    for key in ("timestamp", "time", "date"):
+        value = item.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            return datetime.fromtimestamp(int(value), UTC).date().isoformat()
+        except (TypeError, ValueError, OSError):
+            return str(value)[:10]
+    return ""
+
+
+def _first_float(item: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        value = item.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _float_or_zero(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _calc_sma(values: list[float], window: int) -> float | None:

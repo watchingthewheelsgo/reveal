@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from pydantic import ValidationError
 
+from config import settings as settings_module
 from config.settings import Settings
 from server.bot.base import BotAdapter, BotContext, CommandRouter
 from server.commands import cmd_research, handle_plain_message, register_all_commands
@@ -118,8 +119,72 @@ class SettingsTest(unittest.TestCase):
             settings = self.build_settings()
 
         self.assertTrue(settings.is_longbridge_configured())
+        self.assertTrue(settings.is_longbridge_kline_configured())
         self.assertEqual(settings.longbridge_movers_market, "US")
         self.assertEqual(settings.longbridge_movers_interval_seconds, 300)
+
+    def test_longbridge_cli_can_configure_kline_without_oauth_file(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LONGBRIDGE_ENABLED": "true",
+                "LONGBRIDGE_OAUTH_TOKEN_PATH": "",
+                "LONGBRIDGE_CLI_ENABLED": "true",
+                "LONGBRIDGE_CLI_COMMAND": "longbridge",
+            },
+            clear=False,
+        ):
+            settings = self.build_settings()
+
+        self.assertFalse(settings.is_longbridge_configured())
+        self.assertTrue(settings.is_longbridge_kline_configured())
+        self.assertEqual(settings.longbridge_cli_command, "longbridge")
+
+    def test_opportunity_brief_settings_are_configurable(self):
+        with patch.dict(
+            os.environ,
+            {
+                "OPPORTUNITY_BRIEF_ENABLED": "true",
+                "OPPORTUNITY_BRIEF_INTERVAL_SECONDS": "1800",
+                "OPPORTUNITY_BRIEF_LOOKBACK_MINUTES": "90",
+                "OPPORTUNITY_BRIEF_MAX_CANDIDATES": "3",
+                "OPPORTUNITY_BRIEF_LOW_CONFIDENCE_LIMIT": "7",
+                "OPPORTUNITY_BRIEF_PUSH_EMPTY": "false",
+            },
+            clear=False,
+        ):
+            settings = self.build_settings()
+
+        self.assertTrue(settings.opportunity_brief_enabled)
+        self.assertEqual(settings.opportunity_brief_interval_seconds, 1800)
+        self.assertEqual(settings.opportunity_brief_lookback_minutes, 90)
+        self.assertEqual(settings.opportunity_brief_max_candidates, 3)
+        self.assertEqual(settings.opportunity_brief_low_confidence_limit, 7)
+        self.assertFalse(settings.opportunity_brief_push_empty)
+
+    def test_capability_flags_accept_comma_separated_values(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ENABLED_CAPABILITIES": "system.status, stock.quote",
+                "DISABLED_CAPABILITIES": "twitter.watch, Reddit.Watch",
+            },
+            clear=False,
+        ):
+            settings = self.build_settings()
+
+        self.assertEqual(settings.enabled_capabilities, ["system.status", "stock.quote"])
+        self.assertEqual(settings.disabled_capabilities, ["twitter.watch", "reddit.watch"])
+
+    def test_default_capability_flags_only_enable_technical_watch(self):
+        with patch.dict(os.environ, {}, clear=True):
+            settings = self.build_settings()
+
+        self.assertEqual(settings.enabled_capabilities, ["stock.technical_watch"])
+        self.assertEqual(settings.disabled_capabilities, [])
+        self.assertEqual(settings.technical_watch_analysis_time, "16:45")
+        self.assertFalse(settings.market_data_allow_yfinance_fallback)
+        self.assertTrue(settings.technical_watch_allow_yfinance_fallback)
 
     def test_invalid_schedule_time_fails_fast(self):
         with patch.dict(os.environ, {"DAILY_BRIEFING_TIME": "8am"}, clear=False):
@@ -251,6 +316,16 @@ class DummyAdapter(BotAdapter):
 
 
 class CommandRouterTest(unittest.TestCase):
+    def setUp(self):
+        self.original_enabled_capabilities = settings_module.global_settings.enabled_capabilities
+        self.original_disabled_capabilities = settings_module.global_settings.disabled_capabilities
+        settings_module.global_settings.enabled_capabilities = []
+        settings_module.global_settings.disabled_capabilities = []
+
+    def tearDown(self):
+        settings_module.global_settings.enabled_capabilities = self.original_enabled_capabilities
+        settings_module.global_settings.disabled_capabilities = self.original_disabled_capabilities
+
     def test_register_all_commands_uses_slim_public_command_set(self):
         adapter = DummyAdapter(authorized=True)
         router = CommandRouter(adapter)
@@ -263,16 +338,29 @@ class CommandRouterTest(unittest.TestCase):
                 "help",
                 "status",
                 "stock",
+                "ta",
                 "portfolio",
                 "research",
                 "topic",
                 "x",
                 "reddit",
                 "task",
+                "opportunities",
                 "alert",
                 "movers",
             },
         )
+
+    def test_register_all_commands_skips_disabled_command_capabilities(self):
+        settings_module.global_settings.disabled_capabilities = ["stock.watch", "twitter.watch"]
+        adapter = DummyAdapter(authorized=True)
+        router = CommandRouter(adapter)
+
+        register_all_commands(router, adapter)
+
+        self.assertNotIn("stock", adapter.registered_commands)
+        self.assertNotIn("x", adapter.registered_commands)
+        self.assertIn("help", adapter.registered_commands)
 
     def test_unauthorized_command_is_blocked(self):
         adapter = DummyAdapter(authorized=False)

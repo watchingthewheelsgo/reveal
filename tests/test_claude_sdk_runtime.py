@@ -30,6 +30,8 @@ class ClaudeSdkRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.original_anthropic_default_haiku_model = (
             settings_module.global_settings.anthropic_default_haiku_model
         )
+        self.original_enabled_capabilities = settings_module.global_settings.enabled_capabilities
+        self.original_disabled_capabilities = settings_module.global_settings.disabled_capabilities
         settings_module.global_settings.openai_api_key = "deepseek-key"
         settings_module.global_settings.agent_effort = "max"
         settings_module.global_settings.agent_max_turns = 20
@@ -37,6 +39,8 @@ class ClaudeSdkRuntimeTest(unittest.IsolatedAsyncioTestCase):
         settings_module.global_settings.anthropic_auth_token = ""
         settings_module.global_settings.anthropic_model = "deepseek-v4-pro[1m]"
         settings_module.global_settings.anthropic_default_haiku_model = "deepseek-v4-flash"
+        settings_module.global_settings.enabled_capabilities = []
+        settings_module.global_settings.disabled_capabilities = []
 
     async def asyncTearDown(self):
         settings_module.global_settings.openai_api_key = self.original_openai_api_key
@@ -48,6 +52,8 @@ class ClaudeSdkRuntimeTest(unittest.IsolatedAsyncioTestCase):
         settings_module.global_settings.anthropic_default_haiku_model = (
             self.original_anthropic_default_haiku_model
         )
+        settings_module.global_settings.enabled_capabilities = self.original_enabled_capabilities
+        settings_module.global_settings.disabled_capabilities = self.original_disabled_capabilities
 
     async def test_run_agent_configures_claude_code_for_web_only_research(self):
         captured = {}
@@ -358,6 +364,16 @@ class ClaudeSdkRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PseudoToolCallDetectionTest(unittest.TestCase):
+    def setUp(self):
+        self.original_enabled_capabilities = settings_module.global_settings.enabled_capabilities
+        self.original_disabled_capabilities = settings_module.global_settings.disabled_capabilities
+        settings_module.global_settings.enabled_capabilities = []
+        settings_module.global_settings.disabled_capabilities = []
+
+    def tearDown(self):
+        settings_module.global_settings.enabled_capabilities = self.original_enabled_capabilities
+        settings_module.global_settings.disabled_capabilities = self.original_disabled_capabilities
+
     def test_detects_xml_function_call_text(self):
         answer = """
 好的，让我先加关注 @aleabitoreddit，然后拉取最近推文。

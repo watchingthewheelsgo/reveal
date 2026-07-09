@@ -537,8 +537,15 @@ class FeishuBot(BotAdapter):
 
     def _format_progress_card(self, text: str) -> dict:
         template = "green" if text.startswith("✅") else "red" if text.startswith("❌") else "blue"
+        title = (
+            "Reveal · 研究完成"
+            if text.startswith("✅")
+            else "Reveal · 处理失败"
+            if text.startswith("❌")
+            else "Reveal · 研究中"
+        )
         return _v2_card(
-            title="Reveal Research",
+            title=title,
             elements=markdown_to_card_elements(text),
             template=template,
             config={"update_multi": True},
