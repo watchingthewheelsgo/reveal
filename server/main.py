@@ -85,6 +85,7 @@ async def lifespan(app: FastAPI):
             logger.info("Feishu bot WebSocket disabled; HTTP callback API is available")
 
     # Init scheduler with real jobs
+    from server.capabilities.registry import is_capability_enabled
     from server.scheduler import Scheduler
     from server.tasks.scheduled import configure_scheduled_task_runtime
 
@@ -102,7 +103,8 @@ async def lifespan(app: FastAPI):
         await update_tracking()
         await apply_feedback()
 
-    scheduler.register_cron("tracking_update", tracking_update_job, 16, 30)
+    if is_capability_enabled("stock.track") or is_capability_enabled("stock.pick"):
+        scheduler.register_cron("tracking_update", tracking_update_job, 16, 30)
 
     # Daily briefing (before market open ~8:30 AM ET)
     async def daily_briefing_job():
@@ -115,11 +117,12 @@ async def lifespan(app: FastAPI):
         if feishu_bot:
             await feishu_bot.push_to_admin(text)
 
-    brief_hour, brief_minute = map(int, settings.daily_briefing_time.split(":"))
-    scheduler.register_cron("daily_briefing", daily_briefing_job, brief_hour, brief_minute)
+    if is_capability_enabled("briefing.daily"):
+        brief_hour, brief_minute = map(int, settings.daily_briefing_time.split(":"))
+        scheduler.register_cron("daily_briefing", daily_briefing_job, brief_hour, brief_minute)
 
     # Twitter daily digest
-    if settings.twitter_digest_enabled:
+    if settings.twitter_digest_enabled and is_capability_enabled("twitter.digest"):
 
         async def twitter_digest_job():
             from server.social.digest import generate_twitter_digest
@@ -150,7 +153,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Hourly opportunity brief for human review of candidate trading ideas.
-    if settings.opportunity_brief_enabled:
+    if settings.opportunity_brief_enabled and is_capability_enabled("briefing.opportunity"):
 
         async def opportunity_brief_job():
             from server.opportunities import (
@@ -190,15 +193,16 @@ async def lifespan(app: FastAPI):
         processor = TweetProcessor()
         await run_twitter_monitor(accounts, tg, processor, notify_no_updates=False)
 
-    scheduler.register_interval(
-        "twitter_monitor",
-        twitter_monitor_job,
-        settings.twitter_monitor_interval,
-        run_immediately=True,
-    )
+    if is_capability_enabled("twitter.watch"):
+        scheduler.register_interval(
+            "twitter_monitor",
+            twitter_monitor_job,
+            settings.twitter_monitor_interval,
+            run_immediately=True,
+        )
 
     # Reddit/subreddit monitor
-    if settings.is_reddit_configured():
+    if settings.is_reddit_configured() and is_capability_enabled("reddit.watch"):
 
         async def reddit_monitor_job():
             from config.settings import get_settings
@@ -221,7 +225,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Intraday alerts (every 30 min during market hours)
-    if settings.alert_enabled:
+    if settings.alert_enabled and is_capability_enabled("alert.manage"):
 
         async def alert_cycle_job():
             from server.alerts.engine import run_alert_cycle
@@ -234,7 +238,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Regulatory event alerts (SEC/FDA, independent of market hours)
-    if settings.regulatory_alert_enabled:
+    if settings.regulatory_alert_enabled and is_capability_enabled("alert.manage"):
 
         async def regulatory_alert_cycle_job():
             from server.alerts.regulatory import run_regulatory_alert_cycle
@@ -249,7 +253,7 @@ async def lifespan(app: FastAPI):
         )
 
     # Manual stock watchlist alerts (every 5 minutes, per chat)
-    if telegram_bot or feishu_bot:
+    if (telegram_bot or feishu_bot) and is_capability_enabled("stock.watch"):
 
         async def stock_watch_price_job():
             from server.stock.watchlist import run_stock_watch_price_cycle
@@ -267,8 +271,33 @@ async def lifespan(app: FastAPI):
             "stock_watch_price", stock_watch_price_job, STOCK_WATCH_INTERVAL_SECONDS
         )
 
+    # Daily after-close technical analysis for chat-specific watchlists.
+    if (telegram_bot or feishu_bot) and is_capability_enabled("stock.technical_watch"):
+
+        async def technical_watch_analysis_job():
+            from server.stock.technical_watch import run_technical_watch_analysis_cycle
+
+            await run_technical_watch_analysis_cycle(
+                {
+                    "telegram": telegram_bot,
+                    "feishu": feishu_bot,
+                }
+            )
+
+        tech_hour, tech_minute = map(int, settings.technical_watch_analysis_time.split(":"))
+        scheduler.register_cron(
+            "technical_watch_analysis",
+            technical_watch_analysis_job,
+            tech_hour,
+            tech_minute,
+        )
+
     # Longbridge market mover discovery alerts (every 5 minutes by default)
-    if settings.is_longbridge_configured() and settings.longbridge_movers_enabled:
+    if (
+        settings.is_longbridge_configured()
+        and settings.longbridge_movers_enabled
+        and is_capability_enabled("market.movers")
+    ):
 
         async def market_mover_alert_job():
             from server.alerts.market_movers import run_market_mover_alert_cycle
@@ -286,7 +315,8 @@ async def lifespan(app: FastAPI):
     # User-created one-shot tasks.
     from server.tasks.scheduled import restore_pending_scheduled_tasks
 
-    await restore_pending_scheduled_tasks(scheduler, bot_adapters)
+    if is_capability_enabled("task.schedule"):
+        await restore_pending_scheduled_tasks(scheduler, bot_adapters)
 
     scheduler.start()
     logger.info("Scheduler started")

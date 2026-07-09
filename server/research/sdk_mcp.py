@@ -9,6 +9,7 @@ from claude_agent_sdk import McpSdkServerConfig, SdkMcpTool, create_sdk_mcp_serv
 from loguru import logger
 
 from server import mcp as reveal_mcp
+from server.capabilities.registry import agent_mcp_tool_names
 
 ToolHandler = Callable[..., Awaitable[str]]
 
@@ -36,6 +37,10 @@ def _build_tools() -> list[SdkMcpTool[Any]]:
         ("stock_watch_list", reveal_mcp.stock_watch_list),
         ("stock_watch_add", reveal_mcp.stock_watch_add),
         ("stock_watch_remove", reveal_mcp.stock_watch_remove),
+        ("technical_watch_list", reveal_mcp.technical_watch_list),
+        ("technical_watch_add", reveal_mcp.technical_watch_add),
+        ("technical_watch_remove", reveal_mcp.technical_watch_remove),
+        ("technical_watch_report", reveal_mcp.technical_watch_report),
         ("market_movers_status", reveal_mcp.market_movers_status),
         ("market_movers_check", reveal_mcp.market_movers_check),
         ("market_movers_recent", reveal_mcp.market_movers_recent),
@@ -58,7 +63,10 @@ def _build_tools() -> list[SdkMcpTool[Any]]:
         ("scheduled_task_list", reveal_mcp.scheduled_task_list),
         ("scheduled_task_cancel", reveal_mcp.scheduled_task_cancel),
     ]
-    return [_sdk_tool(name, handler) for name, handler in handlers]
+    enabled_tools = {
+        tool_name.removeprefix("mcp__reveal__") for tool_name in agent_mcp_tool_names()
+    }
+    return [_sdk_tool(name, handler) for name, handler in handlers if name in enabled_tools]
 
 
 def _sdk_tool(name: str, handler: ToolHandler) -> SdkMcpTool[Any]:

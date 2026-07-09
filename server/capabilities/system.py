@@ -10,6 +10,7 @@ from config.settings import get_settings
 from server.capabilities.registry import (
     BUILTIN_AGENT_TOOLS,
     DISALLOWED_LOCAL_TOOLS,
+    is_capability_enabled,
     list_capabilities,
     list_external_services,
 )
@@ -44,6 +45,16 @@ def get_system_status_payload() -> dict[str, Any]:
         database_driver = "invalid"
 
     return {
+        "capabilities": {
+            "enabled": [cap.id for cap in list_capabilities()],
+            "disabled": [
+                cap.id
+                for cap in list_capabilities(include_disabled=True)
+                if not is_capability_enabled(cap.id)
+            ],
+            "enabled_filter": settings.enabled_capabilities,
+            "disabled_filter": settings.disabled_capabilities,
+        },
         "bots": {
             "telegram": {
                 "configured": bool(settings.telegram_bot_token),
@@ -127,6 +138,7 @@ def get_system_status_payload() -> dict[str, Any]:
 def format_system_status(payload: dict[str, Any]) -> str:
     """Format system status for IM clients."""
     bots = payload["bots"]
+    capabilities = payload["capabilities"]
     llm = payload["llm"]
     market = payload["market_data"]
     database = payload["database"]
@@ -138,6 +150,8 @@ def format_system_status(payload: dict[str, Any]) -> str:
         [
             "*Reveal 系统状态*",
             "",
+            f"Capabilities: {len(capabilities['enabled'])} enabled, "
+            f"{len(capabilities['disabled'])} disabled",
             f"Telegram Bot: {_flag(bots['telegram']['configured'])}",
             f"飞书 Bot: {_flag(bots['feishu']['configured'])} "
             f"(WS {_flag(bots['feishu']['websocket_enabled'])})",

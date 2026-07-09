@@ -18,6 +18,7 @@ _TIMEZONE_ALIASES = {
     "US/Alaska": "America/Anchorage",
     "US/Hawaii": "Pacific/Honolulu",
 }
+DEFAULT_ENABLED_CAPABILITIES = ["stock.technical_watch"]
 
 
 class Settings(BaseSettings):
@@ -82,6 +83,12 @@ class Settings(BaseSettings):
     # Finnhub
     finnhub_api_key: str = Field(default="", alias="FINNHUB_API_KEY")
     finnhub_base_url: str = Field(default="https://finnhub.io/api/v1", alias="FINNHUB_BASE_URL")
+    market_data_allow_yfinance_fallback: bool = Field(
+        default=False, alias="MARKET_DATA_ALLOW_YFINANCE_FALLBACK"
+    )
+    technical_watch_allow_yfinance_fallback: bool = Field(
+        default=True, alias="TECHNICAL_WATCH_ALLOW_YFINANCE_FALLBACK"
+    )
 
     def is_finnhub_configured(self) -> bool:
         return bool(self.finnhub_api_key)
@@ -91,6 +98,9 @@ class Settings(BaseSettings):
     twitter_monitor_interval: int = Field(default=3600, alias="TWITTER_MONITOR_INTERVAL")
     twitter_fetch_min_interval: int = Field(default=900, alias="TWITTER_FETCH_MIN_INTERVAL")
     daily_briefing_time: str = Field(default="08:30", alias="DAILY_BRIEFING_TIME")
+    technical_watch_analysis_time: str = Field(
+        default="16:45", alias="TECHNICAL_WATCH_ANALYSIS_TIME"
+    )
     twitter_digest_enabled: bool = Field(default=True, alias="TWITTER_DIGEST_ENABLED")
     twitter_digest_time: str = Field(default="17:00", alias="TWITTER_DIGEST_TIME")
     twitter_digest_timezone: str = Field(default="Asia/Shanghai", alias="TWITTER_DIGEST_TIMEZONE")
@@ -112,6 +122,16 @@ class Settings(BaseSettings):
     reddit_monitor_interval: int = Field(default=1800, alias="REDDIT_MONITOR_INTERVAL")
     reddit_fetch_min_interval: int = Field(default=900, alias="REDDIT_FETCH_MIN_INTERVAL")
     reddit_post_fetch_limit: int = Field(default=25, alias="REDDIT_POST_FETCH_LIMIT")
+
+    # Capability visibility / execution flags.
+    # Empty ENABLED_CAPABILITIES means "all capabilities unless disabled".
+    # Default deployment exposes only stock.technical_watch plus always-on /help.
+    enabled_capabilities: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(DEFAULT_ENABLED_CAPABILITIES), alias="ENABLED_CAPABILITIES"
+    )
+    disabled_capabilities: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="DISABLED_CAPABILITIES"
+    )
 
     # Logging
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
@@ -187,6 +207,8 @@ class Settings(BaseSettings):
         default="https://openapi.longbridge.cn", alias="LONGBRIDGE_API_BASE"
     )
     longbridge_oauth_token_path: str = Field(default="", alias="LONGBRIDGE_OAUTH_TOKEN_PATH")
+    longbridge_cli_enabled: bool = Field(default=True, alias="LONGBRIDGE_CLI_ENABLED")
+    longbridge_cli_command: str = Field(default="longbridge", alias="LONGBRIDGE_CLI_COMMAND")
     longbridge_movers_enabled: bool = Field(default=True, alias="LONGBRIDGE_MOVERS_ENABLED")
     longbridge_movers_market: str = Field(default="US", alias="LONGBRIDGE_MOVERS_MARKET")
     longbridge_movers_interval_seconds: int = Field(
@@ -197,6 +219,12 @@ class Settings(BaseSettings):
 
     def is_longbridge_configured(self) -> bool:
         return bool(self.longbridge_enabled and self.longbridge_oauth_token_path)
+
+    def is_longbridge_kline_configured(self) -> bool:
+        return bool(
+            self.longbridge_enabled
+            and (self.longbridge_oauth_token_path or self.longbridge_cli_enabled)
+        )
 
     # Twitter monitor
     twitter_accounts: Annotated[list[str], NoDecode] = Field(
@@ -279,6 +307,11 @@ class Settings(BaseSettings):
     def parse_reddit_subreddits(cls, value) -> list[str]:
         return cls._parse_string_list(value, "REDDIT_SUBREDDITS")
 
+    @field_validator("enabled_capabilities", "disabled_capabilities", mode="before")
+    @classmethod
+    def parse_capability_lists(cls, value, info) -> list[str]:
+        return [item.lower() for item in cls._parse_string_list(value, info.field_name.upper())]
+
     @field_validator(
         "sec_alert_forms",
         "sec_alert_critical_forms",
@@ -331,7 +364,7 @@ class Settings(BaseSettings):
             normalized = normalized[2:]
         return normalized.strip()
 
-    @field_validator("daily_briefing_time", "twitter_digest_time")
+    @field_validator("daily_briefing_time", "twitter_digest_time", "technical_watch_analysis_time")
     @classmethod
     def validate_hhmm_time(cls, value: str) -> str:
         parts = value.split(":")

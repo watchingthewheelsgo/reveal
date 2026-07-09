@@ -81,6 +81,60 @@ async def cmd_stock_watch(ctx: BotContext, adapter):
     )
 
 
+async def cmd_technical_watch(ctx: BotContext, adapter):
+    """Manage after-close technical-analysis watchlist: /ta [list|add|del|run]."""
+    from server.stock.technical_watch import (
+        add_technical_watch,
+        format_technical_watch_add_result,
+        format_technical_watch_list,
+        format_technical_watch_report,
+        get_technical_watch_list_payload,
+        get_technical_watch_report_payload,
+        platform_for_adapter,
+        remove_technical_watch,
+    )
+
+    sub = ctx.args[0].lower() if ctx.args else "list"
+    if sub in {"list", "ls"}:
+        payload = await get_technical_watch_list_payload(ctx.chat_id)
+        await adapter.send_message(ctx.chat_id, format_technical_watch_list(payload))
+        return
+
+    if sub in {"add", "watch"} and len(ctx.args) >= 2:
+        try:
+            payload = await add_technical_watch(
+                ctx.args[1],
+                chat_id=ctx.chat_id,
+                platform=platform_for_adapter(adapter),
+            )
+        except ValueError as exc:
+            await adapter.send_message(ctx.chat_id, f"❌ {exc}")
+            return
+        await adapter.send_message(ctx.chat_id, format_technical_watch_add_result(payload))
+        return
+
+    if sub in {"del", "delete", "remove", "rm"} and len(ctx.args) >= 2:
+        try:
+            payload = await remove_technical_watch(ctx.args[1], chat_id=ctx.chat_id)
+        except ValueError as exc:
+            await adapter.send_message(ctx.chat_id, f"❌ {exc}")
+            return
+        prefix = "✅" if payload["removed"] else "ℹ️"
+        await adapter.send_message(ctx.chat_id, f"{prefix} {payload['message']}")
+        return
+
+    if sub in {"run", "report", "check"}:
+        await adapter.send_message(ctx.chat_id, "🔎 正在生成关注股票技术分析...")
+        payload = await get_technical_watch_report_payload(ctx.chat_id)
+        await adapter.send_message(ctx.chat_id, format_technical_watch_report(payload))
+        return
+
+    await adapter.send_message(
+        ctx.chat_id,
+        "用法:\n/ta list\n/ta add NVDA\n/ta del NVDA\n/ta run",
+    )
+
+
 async def cmd_portfolio(ctx: BotContext, adapter):
     """Show current open portfolio positions."""
     try:
@@ -952,20 +1006,25 @@ async def cmd_movers(ctx: BotContext, adapter):
 
 def register_all_commands(router, adapter):
     """Register all shared command handlers."""
+    from server.capabilities.registry import list_capabilities
+
+    enabled_commands = {command for cap in list_capabilities() for command in cap.slash_commands}
+    handlers = {
+        "help": lambda ctx: cmd_help(ctx, adapter),
+        "status": lambda ctx: cmd_status(ctx, adapter),
+        "stock": lambda ctx: cmd_stock_watch(ctx, adapter),
+        "ta": lambda ctx: cmd_technical_watch(ctx, adapter),
+        "portfolio": lambda ctx: cmd_portfolio(ctx, adapter),
+        "research": lambda ctx: cmd_research(ctx, adapter),
+        "topic": lambda ctx: cmd_topic(ctx, adapter),
+        "x": lambda ctx: cmd_twatch(ctx, adapter),
+        "reddit": lambda ctx: cmd_reddit_watch(ctx, adapter),
+        "task": lambda ctx: cmd_task(ctx, adapter),
+        "opportunities": lambda ctx: cmd_opportunities(ctx, adapter),
+        "alert": lambda ctx: cmd_alert(ctx, adapter),
+        "movers": lambda ctx: cmd_movers(ctx, adapter),
+    }
     router.register_many(
-        {
-            "help": lambda ctx: cmd_help(ctx, adapter),
-            "status": lambda ctx: cmd_status(ctx, adapter),
-            "stock": lambda ctx: cmd_stock_watch(ctx, adapter),
-            "portfolio": lambda ctx: cmd_portfolio(ctx, adapter),
-            "research": lambda ctx: cmd_research(ctx, adapter),
-            "topic": lambda ctx: cmd_topic(ctx, adapter),
-            "x": lambda ctx: cmd_twatch(ctx, adapter),
-            "reddit": lambda ctx: cmd_reddit_watch(ctx, adapter),
-            "task": lambda ctx: cmd_task(ctx, adapter),
-            "opportunities": lambda ctx: cmd_opportunities(ctx, adapter),
-            "alert": lambda ctx: cmd_alert(ctx, adapter),
-            "movers": lambda ctx: cmd_movers(ctx, adapter),
-        }
+        {command: handler for command, handler in handlers.items() if command in enabled_commands}
     )
     router.register_message_handler(lambda ctx: handle_plain_message(ctx, adapter))

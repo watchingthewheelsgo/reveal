@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from server.capabilities.registry import (
-    BUILTIN_AGENT_TOOLS,
-    agent_mcp_tool_names,
+    agent_allowed_tools as registry_agent_allowed_tools,
+)
+from server.capabilities.registry import (
     format_agent_tool_catalog,
+    is_capability_enabled,
 )
 from server.db.models import ConversationMessage, ResearchSession, SocialPost
 from server.events.types import compact_event_context
@@ -18,12 +20,9 @@ from server.research.workflow import (
 )
 from server.social.events import event_from_social_post
 
-_ALL_MCP_TOOLS = agent_mcp_tool_names()
-_AGENT_TOOLS = [*BUILTIN_AGENT_TOOLS, *_ALL_MCP_TOOLS]
-
 
 def agent_allowed_tools() -> list[str]:
-    return list(dict.fromkeys(_AGENT_TOOLS))
+    return registry_agent_allowed_tools()
 
 
 def agent_system_prompt(allowed_tools: list[str]) -> str:
@@ -33,24 +32,7 @@ def agent_system_prompt(allowed_tools: list[str]) -> str:
         "先基于用户意图制定 plan，再选择真实工具执行；不要用关键词猜测任务类型。\n\n"
         f"{format_agent_tool_catalog(allowed_tools=allowed_tools)}\n\n"
         "工作原则:\n"
-        "1. 简单状态/列表/添加/取消类任务，直接调用对应 Reveal MCP 工具，不要做泛化研究。\n"
-        "2. 研究类任务先 plan，再用内部工具获取精确数据，并用 WebSearch/WebFetch 补充最新信息。\n"
-        "3. 结合用户持仓和关注标的给出个性化影响判断。\n"
-        "4. 区分事实、推断和不确定性；不要把观点当事实。\n"
-        "5. 输出中文，末尾列出真实使用过的来源 URL；没有来源则说明未使用外部来源。\n"
-        "6. 不要读取本地文件、运行命令或修改文件。\n"
-        "7. 用户明确说持有某 ticker 但不想记录数量/成本、只为后续消息提醒时，"
-        "才可调用持仓关注标记工具；它不代表真实交易。\n"
-        "8. 必须通过真实工具调用获取数据；不要在正文中输出 JSON 形式的 tool/arguments 伪调用。\n"
-        "9. 你正在处理当前请求；除非用户询问命令用法，不要建议用户改用 /research、/topic "
-        "或其他命令来完成同一个问题。\n"
-        "10. 研究/解释类输出默认先给结论、证据、技术面、证伪条件和下一步；"
-        "不要写冗长背景报告，除非用户明确要求深度展开。\n"
-        "11. 涉及 ticker 的研究优先调用 verified_market_snapshot，作为行情、技术面、"
-        "近期新闻、历史研究和持仓命中的确定性证据包。\n"
-        "12. 最终答案末尾追加一行机器可读元数据，格式必须是 "
-        'REVEAL_METADATA: {"mentioned_tickers":["NVDA"],"confidence":"high"}。'
-        "mentioned_tickers 只放你在工具结果或证据中确认相关的 ticker；如果没有则为空数组。"
+        f"{_agent_system_rules()}"
     )
 
 
@@ -169,20 +151,16 @@ def freeform_followup_prompt(topic: ResearchSession, message: str) -> str:
 
 
 def agent_message_prompt(topic: ResearchSession, message: str, platform: str = "auto") -> str:
+    operation_guidance = _agent_message_operation_guidance()
+    chat_guidance = _agent_message_chat_guidance()
     return f"""用户正在 Reveal 的 IM Agent 会话里发送自然语言请求。
 
-Reveal 的能力以 MCP tools 暴露给你。请根据用户意图选择真实工具执行，而不是输出工具调用文本。
+当前启用的 Reveal 能力以 MCP tools 暴露给你。
+请根据用户意图选择真实工具执行，而不是输出工具调用文本。
+未出现在当前工具目录或当前提示里的功能视为不存在；不要向用户建议、描述或伪造这些功能。
 
 原则:
-1. 如果用户要执行系统操作，例如添加/移除 Twitter watch list、添加/移除 Reddit subreddit watch list、
-添加/移除股票观察列表、
-添加/移除持仓关注标记（用户说持有某股票但不想记录数量/成本，只为后续消息考虑影响）、
-创建/查看/取消未来定时任务、获取某用户最新推文、获取 subreddit 最新帖子、
-搜索本地推文/Reddit 帖子、查询股票、查看持仓、
-查询交易日记或系统状态，
-直接调用对应 Reveal MCP 工具。
-   - 如果用户说“2小时后”、“今晚7点”、“明天早上”等未来时间后再推送/提醒/查询，
-     调用 scheduled_task_create，而不是现在直接完成任务。
+{operation_guidance}
 2. 如果用户要研究、解释、比较、验证事实或需要最新外部证据，
 结合 Reveal MCP 工具和 WebSearch/WebFetch。
 3. 如果意图不明确，向用户追问一个具体澄清问题。
@@ -200,19 +178,151 @@ Reveal 的能力以 MCP tools 暴露给你。请根据用户意图选择真实�
 当前会话上下文:
 chat_id: {topic.chat_id}
 platform: {platform}
-如果调用 stock_watch_add、stock_watch_remove 或 stock_watch_list，必须使用上面的 chat_id；
-添加/移除时也要传 platform。这样后续价格异动 alert 才能发回当前会话。
-如果用户说“我持有/有仓位/后续关注某股票”但没有给价格数量，调用 portfolio_holding_add；
-这个工具只用于后续消息个性化提醒，不表示真实买入/卖出。
-如果用户说不再持有或取消这个持仓关注标记，调用 portfolio_holding_remove。
-如果用户说“监控 r/stocks / 添加 subreddit / Reddit 关注列表”，调用 reddit_watch_add、
-reddit_watch_remove 或 reddit_watch_list。Reddit 后台只推送 market/stock 强相关内容。
-如果调用 scheduled_task_create、scheduled_task_list 或 scheduled_task_cancel，也必须使用
-上面的 chat_id；创建任务时传 platform，并把用户原始时间短语放入 run_at_text。
+{chat_guidance}
 
 用户消息:
 {message}
 """
+
+
+def _agent_system_rules() -> str:
+    rules = [
+        "简单状态/列表/添加/取消类任务，直接调用对应 Reveal MCP 工具，不要做泛化研究。",
+        "研究类任务先 plan，再用内部工具获取精确数据，并用 WebSearch/WebFetch 补充最新信息。",
+        "结合已启用的用户持仓和关注标的工具给出个性化影响判断。",
+        "区分事实、推断和不确定性；不要把观点当事实。",
+        "输出中文，末尾列出真实使用过的来源 URL；没有来源则说明未使用外部来源。",
+        "不要读取本地文件、运行命令或修改文件。",
+    ]
+    if is_capability_enabled("portfolio.holding_marker"):
+        rules.append(
+            "用户明确说持有某 ticker 但不想记录数量/成本、只为后续消息提醒时，"
+            "才可调用持仓关注标记工具；它不代表真实交易。"
+        )
+    rules.extend(
+        [
+            "必须通过真实工具调用获取数据；不要在正文中输出 JSON 形式的 tool/arguments 伪调用。",
+            "你正在处理当前请求；除非用户询问命令用法，不要建议用户改用 /research、/topic "
+            "或其他命令来完成同一个问题。",
+            "研究/解释类输出默认先给结论、证据、技术面、证伪条件和下一步；"
+            "不要写冗长背景报告，除非用户明确要求深度展开。",
+        ]
+    )
+    if is_capability_enabled("stock.verified_snapshot"):
+        rules.append(
+            "涉及 ticker 的研究优先调用 verified_market_snapshot，作为行情、技术面、"
+            "近期新闻、历史研究和持仓命中的确定性证据包。"
+        )
+    else:
+        rules.append(
+            "涉及 ticker 的研究只能使用当前启用的行情、新闻、历史研究或网页证据工具；"
+            "不要声称使用未启用的证据包。"
+        )
+    rules.append(
+        "最终答案末尾追加一行机器可读元数据，格式必须是 "
+        'REVEAL_METADATA: {"mentioned_tickers":["NVDA"],"confidence":"high"}。'
+        "mentioned_tickers 只放你在工具结果或证据中确认相关的 ticker；如果没有则为空数组。"
+    )
+    return "\n".join(f"{index}. {rule}" for index, rule in enumerate(rules, start=1))
+
+
+def _agent_message_operation_guidance() -> str:
+    operations = [
+        "1. 如果用户要执行系统操作，只能调用当前启用的 Reveal MCP 工具；未启用的功能视为不存在。"
+    ]
+    if is_capability_enabled("system.status"):
+        operations.append("- 系统状态: system_status。")
+    if is_capability_enabled("stock.quote"):
+        operations.append("- 股票实时报价: stock_quote。")
+    if is_capability_enabled("stock.technical"):
+        operations.append("- 股票技术指标: technical_analysis。")
+    if is_capability_enabled("stock.news"):
+        operations.append("- 股票新闻: stock_news。")
+    if is_capability_enabled("stock.score"):
+        operations.append("- 股票多因子评分: stock_score。")
+    if is_capability_enabled("stock.watch"):
+        operations.append("- 股票观察列表: stock_watch_list、stock_watch_add、stock_watch_remove。")
+    if is_capability_enabled("stock.technical_watch"):
+        operations.append(
+            "- 盘后技术分析关注列表: technical_watch_list、technical_watch_add、"
+            "technical_watch_remove、technical_watch_report。"
+        )
+    if is_capability_enabled("portfolio.view"):
+        operations.append("- 当前持仓: portfolio。")
+    if is_capability_enabled("portfolio.holding_marker"):
+        operations.append("- 持仓关注标记: portfolio_holding_add、portfolio_holding_remove。")
+    if is_capability_enabled("market.movers"):
+        operations.append(
+            "- Longbridge 市场异动: market_movers_status、market_movers_check、"
+            "market_movers_recent。"
+        )
+    if is_capability_enabled("twitter.watch"):
+        operations.append(
+            "- Twitter 关注列表: twitter_watch_list、twitter_watch_add、twitter_watch_remove。"
+        )
+    if is_capability_enabled("twitter.digest"):
+        operations.append("- Twitter 最新内容/本地搜索: twitter_latest、twitter_search。")
+    if is_capability_enabled("reddit.watch"):
+        operations.append(
+            "- Reddit subreddit 监控、最新帖子和本地搜索: reddit_watch_list、reddit_watch_add、"
+            "reddit_watch_remove、reddit_latest、reddit_search。"
+        )
+    if is_capability_enabled("journal.view"):
+        operations.append("- 交易日记和盈亏汇总: trading_journal、pnl_summary。")
+    if is_capability_enabled("alert.manage"):
+        operations.append("- 告警状态: alert_status。")
+    if is_capability_enabled("task.schedule"):
+        operations.append(
+            "- 未来定时任务: scheduled_task_create、scheduled_task_list、scheduled_task_cancel。"
+        )
+        operations.append(
+            "  如果用户说“2小时后”、“今晚7点”、“明天早上”等未来时间后再推送/提醒/查询，"
+            "调用 scheduled_task_create，而不是现在直接完成任务。"
+        )
+    if is_capability_enabled("briefing.daily"):
+        operations.append("- 每日市场简报: daily_briefing。")
+    if is_capability_enabled("briefing.opportunity"):
+        operations.append("- 机会简报: opportunity_brief。")
+    return "\n".join(operations)
+
+
+def _agent_message_chat_guidance() -> str:
+    lines: list[str] = []
+    if is_capability_enabled("stock.watch"):
+        lines.append(
+            "如果调用 stock_watch_add、stock_watch_remove 或 stock_watch_list，必须使用上面的 "
+            "chat_id；添加/移除时也要传 platform。这样后续价格异动 alert 才能发回当前会话。"
+        )
+    if is_capability_enabled("stock.technical_watch"):
+        lines.append(
+            "如果用户要添加、移除或查看“关注股票/技术分析关注列表”，调用 "
+            "technical_watch_add、technical_watch_remove 或 technical_watch_list。"
+            "添加/移除必须使用上面的 chat_id，并传 platform；这样盘后技术分析报告才会发回当前会话。"
+        )
+        lines.append(
+            "如果用户要现在看关注股票的技术面，调用 technical_watch_report；"
+            "报告优先使用 Finnhub 行情和公司新闻；"
+            "K 线不足时可用 Longbridge/yfinance 补历史技术指标。"
+        )
+    if is_capability_enabled("portfolio.holding_marker"):
+        lines.append(
+            "如果用户说“我持有/有仓位/后续关注某股票”但没有给价格数量，调用 "
+            "portfolio_holding_add；这个工具只用于后续消息个性化提醒，不表示真实买入/卖出。"
+        )
+        lines.append("如果用户说不再持有或取消这个持仓关注标记，调用 portfolio_holding_remove。")
+    if is_capability_enabled("reddit.watch"):
+        lines.append(
+            "如果用户说“监控 r/stocks / 添加 subreddit / Reddit 关注列表”，调用 "
+            "reddit_watch_add、reddit_watch_remove 或 reddit_watch_list。"
+            "Reddit 后台只推送 market/stock 强相关内容。"
+        )
+    if is_capability_enabled("task.schedule"):
+        lines.append(
+            "如果调用 scheduled_task_create、scheduled_task_list 或 scheduled_task_cancel，"
+            "也必须使用上面的 chat_id；创建任务时传 platform，并把用户原始时间短语放入 "
+            "run_at_text。"
+        )
+    return "\n".join(lines) or "当前没有额外的会话参数约束。"
 
 
 def resume_rebuild_prompt(

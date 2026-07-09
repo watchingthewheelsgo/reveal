@@ -36,7 +36,6 @@ from server.research.prompts import (
 )
 from server.research.sdk_mcp import build_reveal_sdk_mcp_server
 
-REVEAL_MCP_TOOLS = agent_mcp_tool_names()
 AgentEffort = Literal["low", "medium", "high", "xhigh", "max"]
 ProgressCallback = Callable[[str, str], Awaitable[None]]
 
@@ -483,7 +482,7 @@ def _looks_like_pseudo_tool_call_answer(text: str) -> bool:
         "<function_calls" in normalized or "<invoke " in normalized or "<parameter " in normalized
     )
     bracket_tool_markers = "[调用 " in normalized or "[call " in normalized
-    known_tools = [*REVEAL_MCP_TOOLS, "websearch", "webfetch"]
+    known_tools = [*agent_mcp_tool_names(), "websearch", "webfetch"]
     known_tool_mentions = sum(1 for tool in known_tools if tool in normalized)
     return known_tool_mentions >= 1 and (
         (tool_markers >= 1 and argument_markers >= 1) or xml_tool_markers or bracket_tool_markers

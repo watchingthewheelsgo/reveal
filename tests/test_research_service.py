@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from sqlalchemy import select
 
+from config import settings as settings_module
 from server.db import engine as db_engine
 from server.db.engine import get_session_factory
 from server.db.models import ConversationMessage, ResearchSession, SocialPost
@@ -193,6 +194,10 @@ class ResearchServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(research_session.agent_session_id, "agent-session-2")
 
     async def test_top_level_agent_session_is_isolated_from_active_topic(self):
+        original_enabled_capabilities = settings_module.global_settings.enabled_capabilities
+        original_disabled_capabilities = settings_module.global_settings.disabled_capabilities
+        settings_module.global_settings.enabled_capabilities = []
+        settings_module.global_settings.disabled_capabilities = []
         post_id = await self.create_post()
         topic = await start_topic("chat-1", str(post_id), "AI infra")
         agent_session = await start_agent_session("chat-1", "加上 @aleabitoreddit")
@@ -206,12 +211,17 @@ class ResearchServiceTest(unittest.IsolatedAsyncioTestCase):
             calls.append((prompt, resume))
             return AgentRunResult("watch list updated", "agent-session-top")
 
-        with patch("server.research.service.run_agent", new=fake_run_agent):
-            answer = await run_agent_session_message(agent_session, "加上 @aleabitoreddit")
+        try:
+            with patch("server.research.service.run_agent", new=fake_run_agent):
+                answer = await run_agent_session_message(agent_session, "加上 @aleabitoreddit")
+        finally:
+            settings_module.global_settings.enabled_capabilities = original_enabled_capabilities
+            settings_module.global_settings.disabled_capabilities = original_disabled_capabilities
 
         self.assertEqual(answer, "watch list updated")
         self.assertEqual(len(calls), 1)
-        self.assertIn("Twitter watch list", calls[0][0])
+        self.assertIn("Twitter 关注列表", calls[0][0])
+        self.assertIn("twitter_watch_add", calls[0][0])
         self.assertIsNone(calls[0][1])
 
         session_factory = get_session_factory()

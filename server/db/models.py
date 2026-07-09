@@ -131,6 +131,27 @@ class StockWatch(Base):
     )
 
 
+class TechnicalWatch(Base):
+    __tablename__ = "technical_watchlist"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(10), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100), index=True)
+    platform: Mapped[str] = mapped_column(String(20), default="auto")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "ticker",
+            "chat_id",
+            "platform",
+            name="uq_technical_watch_ticker_chat_platform",
+        ),
+    )
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Regulatory Event Alerts
 # ═══════════════════════════════════════════════════════════════════════════════

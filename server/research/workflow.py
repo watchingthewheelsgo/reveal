@@ -11,6 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from server.capabilities.registry import is_capability_enabled
+
 ResearchMode = Literal[
     "social_event",
     "freeform",
@@ -96,19 +98,7 @@ def compile_research_prompt(request: ResearchRequest, task_intro: str) -> str:
         _render_analyst_passes(workflow.analyst_passes),
         "",
         "ExecutionPolicy:",
-        "\n".join(
-            [
-                "1. 先给自己制定简短 plan，再按 EvidencePlan 调用真实工具。",
-                "2. 涉及 ticker 时，优先调用 verified_market_snapshot 作为价格、技术面、新闻、"
-                "持仓命中的 source of truth；再按需要补充 stock_quote / technical_analysis / "
-                "stock_news / research_history。",
-                "3. 社交/Reddit/Twitter 证据只使用 source_context 或工具返回结果；不要声称看过"
-                "未实际获取的数据。",
-                "4. WebSearch/WebFetch 用于补充最新网页证据；引用最终实际使用过的 URL。",
-                "5. 缺数据时输出 missing_data 和影响，不要编造。",
-                "6. 最后必须经过 Risk Reviewer：列出反证、可能过期的信息、最容易错的假设。",
-            ]
-        ),
+        _execution_policy(),
         "",
         "OutputContract:",
         workflow.output_contract,
@@ -138,7 +128,7 @@ def research_output_contract() -> str:
     return """默认输出结构:
 1. TL;DR: 一句话说明方向、置信度、时间窗口、是否值得继续跟踪。
 2. 关键证据: 只列最重要的 3-5 条事实，区分事实和推断；每条说明来自哪个工具或 URL。
-3. 技术面/价格反应: 如果涉及 ticker，必须基于 verified_market_snapshot 或明确说明缺失。
+3. 技术面/价格反应: 如果涉及 ticker，必须基于当前启用的行情证据工具，或明确说明缺失。
 4. 情绪/观点: 只有拿到 Twitter/Reddit/新闻证据时才写；不要泛泛猜测市场情绪。
 5. 持仓/关注影响: 如果命中用户持仓或关注标的，单独说明影响。
 6. Risk Reviewer: 写清楚反证、缺失数据、可能过期信息和最容易错的假设。
@@ -159,9 +149,14 @@ def research_output_contract() -> str:
 def agent_research_workflow_contract() -> str:
     """Compact workflow contract embedded in general IM Agent prompts."""
 
-    return """研究类任务执行 Reveal Research Workflow:
+    market_tool_instruction = (
+        "涉及 ticker 时优先 verified_market_snapshot。"
+        if is_capability_enabled("stock.verified_snapshot")
+        else "涉及 ticker 时只使用当前启用的行情证据工具。"
+    )
+    return f"""研究类任务执行 Reveal Research Workflow:
 - Planner: 判断问题、时间窗口、需要哪些证据。
-- Evidence Collector: 先调用工具拿事实；涉及 ticker 时优先 verified_market_snapshot。
+- Evidence Collector: 先调用工具拿事实；{market_tool_instruction}
 - Analysts: 按需做 news / sentiment / technical / portfolio impact。
 - Risk Reviewer: 主动找反证、缺失数据和过期风险。
 - Synthesizer: 输出简洁中文结论、证伪条件、下一步和 REVEAL_METADATA。
@@ -169,14 +164,16 @@ def agent_research_workflow_contract() -> str:
 
 
 def _evidence_plan(request: ResearchRequest, known_tickers: list[str]) -> list[EvidenceNeed]:
-    needs = [
-        EvidenceNeed(
-            category="portfolio_context",
-            tools=["portfolio"],
-            required_when="所有研究类问题默认需要个性化持仓/关注影响。",
-            output="用户真实未平仓持仓和持仓关注标记。",
-        ),
-    ]
+    needs: list[EvidenceNeed] = []
+    if is_capability_enabled("portfolio.view"):
+        needs.append(
+            EvidenceNeed(
+                category="portfolio_context",
+                tools=["portfolio"],
+                required_when="所有研究类问题默认需要个性化持仓/关注影响。",
+                output="用户真实未平仓持仓和持仓关注标记。",
+            )
+        )
     if request.source_context:
         needs.append(
             EvidenceNeed(
@@ -186,22 +183,25 @@ def _evidence_plan(request: ResearchRequest, known_tickers: list[str]) -> list[E
                 output="原始来源、作者、时间、正文、链接、引用和 canonical_event。",
             )
         )
-    if request.mode == "ticker" or known_tickers:
+    market_snapshot_tools = _market_snapshot_tools()
+    if (request.mode == "ticker" or known_tickers) and market_snapshot_tools:
         needs.append(
             EvidenceNeed(
-                category="verified_market_snapshot",
-                tools=["verified_market_snapshot"],
+                category="market_snapshot",
+                tools=market_snapshot_tools,
                 required_when="任何涉及 ticker 的研究。",
-                output="确定性行情、技术面、近期新闻、历史研究和持仓命中。",
+                output="当前启用工具可提供的行情、技术面、近期新闻、历史研究和持仓命中。",
             )
         )
-    elif request.mode in {"freeform", "followup", "agent_message", "social_event"}:
+    elif request.mode in {"freeform", "followup", "agent_message", "social_event"} and (
+        market_snapshot_tools
+    ):
         needs.append(
             EvidenceNeed(
                 category="ticker_market_snapshot",
-                tools=["verified_market_snapshot"],
+                tools=market_snapshot_tools,
                 required_when="Planner 在用户问题或证据中识别到具体 ticker 时。",
-                output="该 ticker 的确定性行情、技术面、近期新闻、历史研究和持仓命中。",
+                output="该 ticker 的当前启用行情、技术面、近期新闻、历史研究和持仓命中。",
             )
         )
     if request.mode in {"freeform", "followup", "agent_message", "social_event", "summary"}:
@@ -213,23 +213,25 @@ def _evidence_plan(request: ResearchRequest, known_tickers: list[str]) -> list[E
                 output="真实来源 URL、发布日期和与问题直接相关的事实。",
             )
         )
-    if request.mode in {"social_event", "followup", "agent_message"}:
+    social_memory_tools = _social_memory_tools()
+    if request.mode in {"social_event", "followup", "agent_message"} and social_memory_tools:
         needs.append(
             EvidenceNeed(
                 category="social_memory",
-                tools=["twitter_search", "reddit_search"],
+                tools=social_memory_tools,
                 required_when="需要查 Reveal 已缓存社交/Reddit 证据或同一主题历史讨论时。",
                 output="相关历史 post、观点来源和链接。",
             )
         )
-    needs.append(
-        EvidenceNeed(
-            category="market_skill_lenses",
-            tools=["market_skill_catalog"],
-            required_when="需要显式 bull/bear/macro/geopolitical/regulatory/momentum 视角时。",
-            output="可选择的分析视角；bias 只能用于解释，不能污染事实层。",
+    if is_capability_enabled("research.market_skills"):
+        needs.append(
+            EvidenceNeed(
+                category="market_skill_lenses",
+                tools=["market_skill_catalog"],
+                required_when="需要显式 bull/bear/macro/geopolitical/regulatory/momentum 视角时。",
+                output="可选择的分析视角；bias 只能用于解释，不能污染事实层。",
+            )
         )
-    )
     return needs
 
 
@@ -264,7 +266,7 @@ def _analyst_passes(request: ResearchRequest, known_tickers: list[str]) -> list[
             [
                 AnalystPass(
                     name="Technical Analyst",
-                    goal="用 verified_market_snapshot 判断价格反应、趋势、量能和关键位。",
+                    goal="用当前启用的行情证据工具判断价格反应、趋势、量能和关键位。",
                     output="price_action, trend, volume, invalidation_levels。",
                 ),
                 AnalystPass(
@@ -317,6 +319,56 @@ def _known_tickers(request: ResearchRequest) -> list[str]:
             tickers.append(ticker)
             seen.add(ticker)
     return tickers
+
+
+def _execution_policy() -> str:
+    lines = ["1. 先给自己制定简短 plan，再按 EvidencePlan 调用真实工具。"]
+    if is_capability_enabled("stock.verified_snapshot"):
+        lines.append(
+            "2. 涉及 ticker 时，优先调用 verified_market_snapshot 作为价格、技术面、新闻、"
+            "持仓命中的 source of truth；再按需要补充其他已启用行情工具。"
+        )
+    else:
+        lines.append(
+            "2. 涉及 ticker 时，只使用 EvidencePlan 中当前启用的行情、新闻、"
+            "历史研究或网页证据工具。"
+        )
+    lines.extend(
+        [
+            "3. 社交/Reddit/Twitter 证据只使用 source_context 或工具返回结果；不要声称看过"
+            "未实际获取的数据。",
+            "4. WebSearch/WebFetch 用于补充最新网页证据；引用最终实际使用过的 URL。",
+            "5. 缺数据时输出 missing_data 和影响，不要编造。",
+            "6. 最后必须经过 Risk Reviewer：列出反证、可能过期的信息、最容易错的假设。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _market_snapshot_tools() -> list[str]:
+    if is_capability_enabled("stock.verified_snapshot"):
+        return ["verified_market_snapshot"]
+    tools = []
+    if is_capability_enabled("stock.quote"):
+        tools.append("stock_quote")
+    if is_capability_enabled("stock.technical"):
+        tools.append("technical_analysis")
+    if is_capability_enabled("stock.news"):
+        tools.append("stock_news")
+    if is_capability_enabled("research.history"):
+        tools.append("research_history")
+    if is_capability_enabled("portfolio.view"):
+        tools.append("portfolio")
+    return tools
+
+
+def _social_memory_tools() -> list[str]:
+    tools = []
+    if is_capability_enabled("twitter.digest"):
+        tools.append("twitter_search")
+    if is_capability_enabled("reddit.watch"):
+        tools.append("reddit_search")
+    return tools
 
 
 def _render_evidence_plan(plan: list[EvidenceNeed]) -> str:

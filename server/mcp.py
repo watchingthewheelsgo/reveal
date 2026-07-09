@@ -203,6 +203,55 @@ async def stock_watch_remove(ticker: str, chat_id: str, platform: str = "") -> s
 
 
 @mcp.tool()
+async def technical_watch_list(chat_id: str = "") -> str:
+    """查看盘后技术分析关注列表。chat_id 为空时返回全部会话关注列表。"""
+    from server.stock.technical_watch import get_technical_watch_list_payload
+
+    await _ensure_database()
+    return json.dumps(await get_technical_watch_list_payload(chat_id or None), ensure_ascii=False)
+
+
+@mcp.tool()
+async def technical_watch_add(
+    ticker: str,
+    chat_id: str,
+    platform: str = "auto",
+) -> str:
+    """把股票加入当前会话的盘后技术分析关注列表。"""
+    from server.stock.technical_watch import add_technical_watch
+
+    await _ensure_database()
+    return json.dumps(
+        await add_technical_watch(ticker, chat_id=chat_id, platform=platform),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+async def technical_watch_remove(ticker: str, chat_id: str, platform: str = "") -> str:
+    """把股票移出盘后技术分析关注列表。platform 为空时移除该 chat_id 下所有平台的同一 ticker。"""
+    from server.stock.technical_watch import remove_technical_watch
+
+    await _ensure_database()
+    return json.dumps(
+        await remove_technical_watch(ticker, chat_id=chat_id, platform=platform or None),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+async def technical_watch_report(chat_id: str = "") -> str:
+    """为当前技术分析关注列表生成即时报告；日常会在盘后自动推送。"""
+    from server.stock.technical_watch import (
+        format_technical_watch_report,
+        get_technical_watch_report_payload,
+    )
+
+    await _ensure_database()
+    return format_technical_watch_report(await get_technical_watch_report_payload(chat_id or None))
+
+
+@mcp.tool()
 async def market_movers_status() -> str:
     """查看 Longbridge 异动监控配置和启用状态。"""
     from server.alerts.market_movers import get_market_mover_status_payload
