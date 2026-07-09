@@ -237,6 +237,14 @@ class FeishuBot(BotAdapter):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._reply_card_in_thread_sync, message_id, card)
 
+    async def reply_to_message(self, chat_id: str, message_id: str, text: str) -> str | None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._reply_to_message_sync, message_id, text)
+
+    async def reply_card_to_message(self, chat_id: str, message_id: str, card: dict) -> str | None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._reply_card_to_message_sync, message_id, card)
+
     async def upload_image(self, image_url: str, alt_text: str | None = None) -> str | None:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._upload_image_url_sync, image_url, alt_text)
@@ -486,7 +494,26 @@ class FeishuBot(BotAdapter):
             logger.warning("Feishu markdown thread reply failed; falling back to text: {}", exc)
             return self._reply_text_in_thread_sync(message_id, text)
 
+    def _reply_to_message_sync(self, message_id: str, text: str) -> str | None:
+        try:
+            return self._reply_card_to_message_sync(message_id, _markdown_card(text))
+        except Exception as exc:
+            logger.warning("Feishu markdown quote reply failed; falling back to text: {}", exc)
+            return self._reply_text_to_message_sync(message_id, text)
+
     def _reply_card_in_thread_sync(self, message_id: str, card: dict) -> str | None:
+        return self._reply_card_sync(message_id, card, reply_in_thread=True)
+
+    def _reply_card_to_message_sync(self, message_id: str, card: dict) -> str | None:
+        return self._reply_card_sync(message_id, card, reply_in_thread=False)
+
+    def _reply_card_sync(
+        self,
+        message_id: str,
+        card: dict,
+        *,
+        reply_in_thread: bool,
+    ) -> str | None:
         payload = self._format_feishu_card(card)
         request = (
             ReplyMessageRequest.builder()
@@ -495,7 +522,7 @@ class FeishuBot(BotAdapter):
                 ReplyMessageRequestBody.builder()
                 .msg_type("interactive")
                 .content(json.dumps(payload))
-                .reply_in_thread(True)
+                .reply_in_thread(reply_in_thread)
                 .build()
             )
             .build()
@@ -508,6 +535,18 @@ class FeishuBot(BotAdapter):
         return None
 
     def _reply_text_in_thread_sync(self, message_id: str, text: str) -> str | None:
+        return self._reply_text_sync(message_id, text, reply_in_thread=True)
+
+    def _reply_text_to_message_sync(self, message_id: str, text: str) -> str | None:
+        return self._reply_text_sync(message_id, text, reply_in_thread=False)
+
+    def _reply_text_sync(
+        self,
+        message_id: str,
+        text: str,
+        *,
+        reply_in_thread: bool,
+    ) -> str | None:
         request = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
@@ -515,7 +554,7 @@ class FeishuBot(BotAdapter):
                 ReplyMessageRequestBody.builder()
                 .msg_type("text")
                 .content(json.dumps({"text": text}))
-                .reply_in_thread(True)
+                .reply_in_thread(reply_in_thread)
                 .build()
             )
             .build()

@@ -144,6 +144,24 @@ class FeishuEventTest(unittest.TestCase):
         self.assertEqual(payload["body"]["elements"][0]["tag"], "markdown")
         self.assertIn("**结论**", payload["body"]["elements"][0]["content"])
 
+    def test_quote_text_replies_do_not_create_thread(self):
+        bot = FeishuBot()
+        message_api = DummyFeishuMessageApi()
+        bot.client = cast(
+            Any, SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=message_api)))
+        )
+
+        message_id = bot._reply_to_message_sync("user-msg", "**结论**\n- 继续观察 NVDA")
+
+        self.assertEqual(message_id, "msg-1")
+        request = message_api.replied[0]
+        self.assertEqual(request.message_id, "user-msg")
+        self.assertEqual(request.request_body.msg_type, "interactive")
+        self.assertFalse(request.request_body.reply_in_thread)
+        payload = json.loads(request.request_body.content)
+        self.assertEqual(payload["schema"], "2.0")
+        self.assertEqual(payload["body"]["elements"][0]["tag"], "markdown")
+
     def test_markdown_card_uses_json_v2_markdown_component(self):
         card = _markdown_card(
             "| Ticker | Move | Reason |\n"
@@ -176,7 +194,7 @@ class FeishuEventTest(unittest.TestCase):
         self.assertNotIn("elements", payload)
         self.assertIn("tag': 'markdown'", rendered)
         self.assertIn("| --- | --- |", rendered)
-        self.assertIn("继续回复本话题即可追问", rendered)
+        self.assertIn("继续回复这条结果即可追问", rendered)
 
     def test_markdown_detection_keeps_simple_status_as_text(self):
         self.assertFalse(_should_send_as_markdown_card("正在检查告警"))

@@ -63,6 +63,10 @@ class BotAdapter(ABC):
         await self.send_card(chat_id, card)
         return None
 
+    async def reply_card_to_message(self, chat_id: str, message_id: str, card: dict) -> str | None:
+        """Reply with a card quoting message_id in the main chat."""
+        return await self.reply_card_in_thread(chat_id, message_id, card)
+
     async def upload_image(self, image_url: str, alt_text: str | None = None) -> str | None:
         """Upload an external image and return an adapter-native image key if supported."""
         return None
@@ -95,6 +99,10 @@ class BotAdapter(ABC):
         """Reply inside a thread anchored to message_id."""
         await self.send_message(chat_id, text)
         return None
+
+    async def reply_to_message(self, chat_id: str, message_id: str, text: str) -> str | None:
+        """Reply quoting message_id in the main chat."""
+        return await self.reply_in_thread(chat_id, message_id, text)
 
     def is_authorized(self, ctx: BotContext) -> bool:
         return True

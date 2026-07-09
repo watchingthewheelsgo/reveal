@@ -130,10 +130,12 @@ class ResearchProgressReporter:
         adapter: BotAdapter,
         chat_id: str,
         reply_to_message_id: str = "",
+        quote_message_id: str = "",
     ):
         self.adapter = adapter
         self.chat_id = chat_id
         self.reply_to_message_id = reply_to_message_id
+        self.quote_message_id = quote_message_id
         self.status_message_id: str | None = None
         self.step_count = 0
         self._started_at = monotonic()
@@ -143,9 +145,10 @@ class ResearchProgressReporter:
     async def start(self, title: str) -> None:
         text = self._status_text(title=title)
         logger.info(
-            "Research progress start: chat_id={} reply_to={} title={}",
+            "Research progress start: chat_id={} reply_to={} quote={} title={}",
             self.chat_id,
             self.reply_to_message_id or "-",
+            self.quote_message_id or "-",
             title,
         )
         try:
@@ -154,13 +157,20 @@ class ResearchProgressReporter:
                 self.status_message_id = await self.adapter.reply_card_in_thread(
                     self.chat_id, self.reply_to_message_id, card
                 )
+            elif self.quote_message_id:
+                self.status_message_id = await self.adapter.reply_card_to_message(
+                    self.chat_id, self.quote_message_id, card
+                )
             else:
                 self.status_message_id = await self.adapter.send_card_returning_id(
                     self.chat_id, card
                 )
         except Exception:
             logger.exception("Research progress start failed; falling back to text message")
-            await self.adapter.send_message(self.chat_id, text)
+            if self.quote_message_id:
+                await self.adapter.reply_to_message(self.chat_id, self.quote_message_id, text)
+            else:
+                await self.adapter.send_message(self.chat_id, text)
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
     async def on_progress(self, event_type: str, detail: str) -> None:
@@ -188,17 +198,21 @@ class ResearchProgressReporter:
         )
         if self.status_message_id and getattr(self.adapter, "supports_message_edit", True):
             await self._publish_status(self._status_text(done=True))
-        anchor_message_id = self.reply_to_message_id or self.status_message_id
-        if anchor_message_id:
+        quote_message_id = self.quote_message_id if not self.reply_to_message_id else ""
+        anchor_message_id = self.reply_to_message_id or (
+            "" if quote_message_id else self.status_message_id
+        )
+        if anchor_message_id or quote_message_id:
             try:
                 return await self._send_result_cards_with_retry(
                     result_text,
                     elapsed,
-                    anchor_message_id,
+                    anchor_message_id or None,
+                    quote_message_id or None,
                 )
             except Exception as exc:
                 logger.exception(
-                    "Research result thread card reply failed; sending regular card: {}",
+                    "Research result anchored card reply failed; sending regular card: {}",
                     exc,
                 )
                 result_text = _remaining_text_from_error(exc) or result_text
@@ -223,10 +237,15 @@ class ResearchProgressReporter:
         if self.status_message_id:
             await self._publish_status(f"❌ {_error_text(error_text)}")
         error_card = _error_card(error_text, self.step_count, elapsed)
-        anchor_message_id = self.reply_to_message_id or self.status_message_id
+        quote_message_id = self.quote_message_id if not self.reply_to_message_id else ""
+        anchor_message_id = self.reply_to_message_id or (
+            "" if quote_message_id else self.status_message_id
+        )
         try:
             if anchor_message_id:
                 await self.adapter.reply_card_in_thread(self.chat_id, anchor_message_id, error_card)
+            elif quote_message_id:
+                await self.adapter.reply_card_to_message(self.chat_id, quote_message_id, error_card)
             else:
                 await self.adapter.send_card_returning_id(self.chat_id, error_card)
         except Exception as exc:
@@ -242,6 +261,7 @@ class ResearchProgressReporter:
         result_text: str,
         elapsed_seconds: float,
         anchor_message_id: str | None,
+        quote_message_id: str | None = None,
     ) -> str | None:
         cards = _result_cards(
             result_text,
@@ -251,7 +271,7 @@ class ResearchProgressReporter:
             stage_markdown=self._stages.result_markdown(),
         )
         try:
-            return await self._send_result_cards(cards, anchor_message_id)
+            return await self._send_result_cards(cards, anchor_message_id, quote_message_id)
         except CardBatchDeliveryError as exc:
             if not _is_table_limit_error(exc.original):
                 raise
@@ -270,17 +290,24 @@ class ResearchProgressReporter:
                 stage_markdown=self._stages.result_markdown(),
                 max_tables_per_card=SAFE_TABLES_PER_CARD,
             )
-            return await self._send_result_cards(safe_cards, anchor_message_id)
+            return await self._send_result_cards(safe_cards, anchor_message_id, quote_message_id)
 
     async def _send_result_cards(
         self,
         cards: list[dict],
         anchor_message_id: str | None,
+        quote_message_id: str | None = None,
     ) -> str | None:
         result_message_id: str | None = None
         for index, card in enumerate(cards):
             try:
-                if anchor_message_id:
+                if quote_message_id:
+                    result_message_id = await self.adapter.reply_card_to_message(
+                        self.chat_id,
+                        quote_message_id,
+                        card,
+                    )
+                elif anchor_message_id:
                     result_message_id = await self.adapter.reply_card_in_thread(
                         self.chat_id,
                         anchor_message_id,
@@ -300,17 +327,26 @@ class ResearchProgressReporter:
         return result_message_id
 
     async def _publish_status(self, text: str) -> None:
-        anchor_message_id = self.reply_to_message_id or self.status_message_id
-        if not anchor_message_id:
-            await self.adapter.send_message(self.chat_id, text)
-            return
         if not getattr(self.adapter, "supports_message_edit", True):
             try:
-                await self.adapter.reply_in_thread(self.chat_id, anchor_message_id, text)
+                if self.reply_to_message_id:
+                    await self.adapter.reply_in_thread(self.chat_id, self.reply_to_message_id, text)
+                elif self.quote_message_id:
+                    await self.adapter.reply_to_message(self.chat_id, self.quote_message_id, text)
+                elif self.status_message_id:
+                    await self.adapter.reply_in_thread(self.chat_id, self.status_message_id, text)
+                else:
+                    await self.adapter.send_message(self.chat_id, text)
             except Exception:
-                logger.exception("Research progress thread reply failed")
+                logger.exception("Research progress anchored reply failed")
             return
         if not self.status_message_id:
+            if self.reply_to_message_id:
+                await self.adapter.reply_in_thread(self.chat_id, self.reply_to_message_id, text)
+            elif self.quote_message_id:
+                await self.adapter.reply_to_message(self.chat_id, self.quote_message_id, text)
+            else:
+                await self.adapter.send_message(self.chat_id, text)
             return
         try:
             await self.adapter.edit_message(self.chat_id, self.status_message_id, text)
@@ -438,7 +474,7 @@ def _result_card_part(
     stage_label = f" · {stage_note}" if stage_note else ""
     metadata = (
         f"{step_count} 个工具步骤 · {elapsed_seconds:.1f}s{part_label}{stage_label} "
-        "· 继续回复本话题即可追问"
+        "· 继续回复这条结果即可追问"
     )
     title = "Reveal · 研究结果"
     elements: list[dict] = [

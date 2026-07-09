@@ -308,7 +308,8 @@ async def handle_plain_message(ctx: BotContext, adapter):
             if routed:
                 return
 
-        reply_anchor = ctx.reply_to_message_id or ctx.message_id
+        reply_anchor = ""
+        quote_anchor = ctx.message_id
         _spawn_background_task(
             _run_agent_message_job(
                 ctx.chat_id,
@@ -316,6 +317,7 @@ async def handle_plain_message(ctx: BotContext, adapter):
                 adapter,
                 reply_anchor,
                 ctx.message_id,
+                quote_anchor,
             ),
             "agent message",
         )
@@ -432,12 +434,18 @@ async def _run_agent_message_job(
     adapter,
     reply_to: str = "",
     source_message_id: str = "",
+    quote_message_id: str = "",
 ) -> None:
     from server.research.progress import ResearchProgressReporter
     from server.research.service import run_agent_session_message, start_agent_session
     from server.stock.watchlist import platform_for_adapter
 
-    reporter = ResearchProgressReporter(adapter, chat_id, reply_to)
+    reporter = ResearchProgressReporter(
+        adapter,
+        chat_id,
+        reply_to,
+        quote_message_id=quote_message_id,
+    )
     platform = platform_for_adapter(adapter)
     try:
         session = await start_agent_session(chat_id, text)

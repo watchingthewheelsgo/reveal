@@ -425,7 +425,7 @@ class AgentFirstRoutingTest(unittest.TestCase):
 
         self.assertEqual(spawned, {"label": "agent message"})
 
-    def test_top_level_plain_message_anchors_agent_reply_to_source_message(self):
+    def test_top_level_plain_message_quotes_source_message_without_thread(self):
         adapter = DummyAdapter(authorized=True)
         ctx = BotContext(
             chat_id="chat-1",
@@ -438,11 +438,19 @@ class AgentFirstRoutingTest(unittest.TestCase):
         async def noop():
             return None
 
-        def fake_job(chat_id, text, adapter_arg, reply_to="", source_message_id=""):
+        def fake_job(
+            chat_id,
+            text,
+            adapter_arg,
+            reply_to="",
+            source_message_id="",
+            quote_message_id="",
+        ):
             captured["chat_id"] = chat_id
             captured["text"] = text
             captured["reply_to"] = reply_to
             captured["source_message_id"] = source_message_id
+            captured["quote_message_id"] = quote_message_id
             return noop()
 
         def fake_spawn(coro, label: str) -> None:
@@ -460,8 +468,61 @@ class AgentFirstRoutingTest(unittest.TestCase):
             {
                 "chat_id": "chat-1",
                 "text": "分析 NVDA",
-                "reply_to": "user-msg",
+                "reply_to": "",
                 "source_message_id": "user-msg",
+                "quote_message_id": "user-msg",
+                "label": "agent message",
+            },
+        )
+
+    def test_unbound_reply_message_quotes_current_message_without_thread(self):
+        adapter = DummyAdapter(authorized=True)
+        ctx = BotContext(
+            chat_id="chat-1",
+            user_id="user-1",
+            text="分析一下",
+            message_id="user-reply",
+            reply_to_message_id="unbound-parent",
+        )
+        captured: dict[str, str] = {}
+
+        async def noop():
+            return None
+
+        def fake_job(
+            chat_id,
+            text,
+            adapter_arg,
+            reply_to="",
+            source_message_id="",
+            quote_message_id="",
+        ):
+            captured["chat_id"] = chat_id
+            captured["text"] = text
+            captured["reply_to"] = reply_to
+            captured["source_message_id"] = source_message_id
+            captured["quote_message_id"] = quote_message_id
+            return noop()
+
+        def fake_spawn(coro, label: str) -> None:
+            captured["label"] = label
+            coro.close()
+
+        with (
+            patch("server.bot.bindings.resolve_message_binding", new=AsyncMock(return_value=None)),
+            patch("server.commands._run_agent_message_job", new=fake_job),
+            patch("server.commands._spawn_background_task", new=fake_spawn),
+        ):
+            asyncio.run(handle_plain_message(ctx, adapter))
+
+        self.assertEqual(
+            captured,
+            {
+                "chat_id": "chat-1",
+                "text": "分析一下",
+                "reply_to": "",
+                "source_message_id": "user-reply",
+                "quote_message_id": "user-reply",
                 "label": "agent message",
             },
         )

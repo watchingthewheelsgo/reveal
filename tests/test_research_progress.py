@@ -10,6 +10,8 @@ class FakeProgressAdapter:
 
     def __init__(self):
         self.thread_cards = []
+        self.quote_cards = []
+        self.quote_messages = []
         self.messages = []
         self.sent_cards = []
         self.edits = []
@@ -27,6 +29,14 @@ class FakeProgressAdapter:
     async def reply_card_in_thread(self, chat_id: str, message_id: str, card: dict) -> str | None:
         self.thread_cards.append((chat_id, message_id, card))
         return "result-card"
+
+    async def reply_card_to_message(self, chat_id: str, message_id: str, card: dict) -> str | None:
+        self.quote_cards.append((chat_id, message_id, card))
+        return f"quote-card-{len(self.quote_cards)}"
+
+    async def reply_to_message(self, chat_id: str, message_id: str, text: str) -> str | None:
+        self.quote_messages.append((chat_id, message_id, text))
+        return f"quote-message-{len(self.quote_messages)}"
 
     async def edit_message(self, chat_id: str, message_id: str, text: str) -> None:
         self.edits.append((chat_id, message_id, text))
@@ -56,10 +66,28 @@ class ResearchProgressReporterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result_card["header"]["template"], "green")
         self.assertEqual(result_card["header"]["title"]["content"], "Reveal · 研究结果")
         self.assertEqual(result_card["elements"][0]["tag"], "note")
-        self.assertIn("继续回复本话题即可追问", str(result_card["elements"][0]))
+        self.assertIn("继续回复这条结果即可追问", str(result_card["elements"][0]))
         self.assertIn("研究流程", str(result_card["elements"]))
         self.assertIn("这是研究结论", str(result_card["elements"]))
         self.assertFalse(adapter.messages)
+
+    async def test_finish_quotes_source_message_without_thread(self):
+        adapter = FakeProgressAdapter()
+        reporter = ResearchProgressReporter(
+            cast(BotAdapter, adapter),
+            "chat-1",
+            quote_message_id="user-msg",
+        )
+
+        await reporter.start("Agent 处理中...")
+        result_id = await reporter.finish("这是研究结论")
+
+        self.assertEqual(result_id, "quote-card-2")
+        self.assertEqual([item[1] for item in adapter.quote_cards], ["user-msg", "user-msg"])
+        self.assertEqual(adapter.edits[0][1], "quote-card-1")
+        self.assertEqual(adapter.thread_cards, [])
+        result_card = adapter.quote_cards[-1][2]
+        self.assertIn("继续回复这条结果即可追问", str(result_card["elements"][0]))
 
     async def test_progress_updates_show_research_stages(self):
         adapter = FakeProgressAdapter()
