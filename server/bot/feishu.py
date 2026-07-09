@@ -241,6 +241,41 @@ class FeishuBot(BotAdapter):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._upload_image_url_sync, image_url, alt_text)
 
+    async def upload_image_bytes(
+        self,
+        image_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        alt_text: str | None = None,
+    ) -> str | None:
+        if not image_bytes:
+            return None
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None,
+            self._create_image_from_bytes_sync,
+            image_bytes,
+            _image_filename(filename, alt_text),
+        )
+
+    async def send_image_bytes(
+        self,
+        chat_id: str,
+        image_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        caption: str | None = None,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None,
+            self._send_image_bytes_sync,
+            chat_id,
+            image_bytes,
+            filename,
+            caption,
+        )
+
     async def push_to_admin(self, text: str) -> None:
         for chat_id in self.admin_chat_ids:
             await self.send_message(chat_id, text)
@@ -375,6 +410,34 @@ class FeishuBot(BotAdapter):
             return response.data.message_id
         return None
 
+    def _send_image_bytes_sync(
+        self,
+        chat_id: str,
+        image_bytes: bytes,
+        filename: str,
+        caption: str | None = None,
+    ) -> None:
+        image_key = self._create_image_from_bytes_sync(image_bytes, filename)
+        if not image_key:
+            return
+        request = (
+            CreateMessageRequest.builder()
+            .receive_id_type("chat_id")
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type("image")
+                .content(json.dumps({"image_key": image_key}))
+                .build()
+            )
+            .build()
+        )
+        response = self.client.im.v1.message.create(request)
+        if not response.success():
+            raise RuntimeError(f"Feishu image send failed: {response.code} - {response.msg}")
+        if caption:
+            self._send_text_sync(chat_id, caption)
+
     def _send_text_returning_id_sync(self, chat_id: str, text: str) -> str | None:
         if _should_send_as_markdown_card(text):
             try:
@@ -490,8 +553,19 @@ class FeishuBot(BotAdapter):
             logger.debug(f"Feishu image skipped because it is too large: {image_url}")
             return None
 
+        image_key = self._create_image_from_bytes_sync(
+            image_bytes,
+            _image_filename(image_url, alt_text),
+        )
+        if image_key:
+            self._image_key_cache[image_url] = image_key
+            if len(self._image_key_cache) > 512:
+                self._image_key_cache.pop(next(iter(self._image_key_cache)))
+        return image_key
+
+    def _create_image_from_bytes_sync(self, image_bytes: bytes, filename: str) -> str | None:
         image_stream = BytesIO(image_bytes)
-        image_stream.name = _image_filename(image_url, alt_text)
+        image_stream.name = filename
         request = (
             CreateImageRequest.builder()
             .request_body(
@@ -508,11 +582,7 @@ class FeishuBot(BotAdapter):
             )
             return None
         if upload_response.data and upload_response.data.image_key:
-            image_key = upload_response.data.image_key
-            self._image_key_cache[image_url] = image_key
-            if len(self._image_key_cache) > 512:
-                self._image_key_cache.pop(next(iter(self._image_key_cache)))
-            return image_key
+            return upload_response.data.image_key
         return None
 
     def _format_feishu_card(self, card: dict) -> dict:

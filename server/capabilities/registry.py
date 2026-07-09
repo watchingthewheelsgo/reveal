@@ -269,8 +269,9 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         kind="workflow",
         group="股票",
         description=(
-            "维护当前会话的技术分析关注列表；每天盘后按关注股票生成量价、均线、"
-            "MACD、支撑/阻力、回撤和公司当日新闻报告。"
+            "维护当前会话的技术分析关注列表；每天盘后按关注股票生成 OHLCV 量价、"
+            "均线、七指标投票、K线形态、海龟突破、支撑/阻力、Longbridge 资金/盘口"
+            "和公司当日新闻报告。"
         ),
         slash_commands=("ta",),
         natural_examples=(
@@ -296,7 +297,10 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         ),
         usage="/ta list|add TICKER|del TICKER|run",
         side_effects="add/remove 会更新当前会话的盘后技术分析关注列表；后台每天盘后推送报告。",
-        notes="大单/机构动向只有在接入逐笔或 Level 2 数据后才可直接判断；当前仅做量价推断。",
+        notes=(
+            "已接入 Longbridge 逐笔成交、资金流、Level 2 盘口和做空成交时会展示大单/"
+            "盘口线索；机构身份仍需持仓披露或公告验证。"
+        ),
     ),
     CapabilitySpec(
         id="stock.verified_snapshot",

@@ -63,6 +63,40 @@ Reveal 可以用仓库根目录的 `render.yaml` 作为 Render Blueprint 部署�
 curl https://<your-service>.onrender.com/health
 ```
 
+## VPS Docker update
+
+VPS 上已有代码和容器时，可以直接用仓库里的更新脚本构建镜像并切换服务：
+
+```bash
+scripts/docker-update.sh
+```
+
+脚本会先 `git pull --ff-only`、构建 Docker 镜像，然后停止旧容器并启动新容器；
+健康检查失败会自动恢复旧容器。
+
+Longbridge OAuth token 会自动从以下位置发现并挂载到容器
+`/app/secrets/longbridge/reveal-oauth.json`：
+
+```text
+/opt/reveal/secrets/longbridge/reveal-oauth.json
+~/.longbridge/reveal-oauth.json
+/opt/reveal/secrets/longbridge/reveal-auth.json
+~/.longbridge/reveal-auth.json
+```
+
+如果你放在别的位置：
+
+```bash
+LONGBRIDGE_HOST_TOKEN_PATH=/path/to/reveal-oauth.json scripts/docker-update.sh
+```
+
+常用覆盖项：
+
+```bash
+HOST_PORT=8000 APP_PORT=10000 ENV_FILE=.env scripts/docker-update.sh
+NO_CACHE=1 scripts/docker-update.sh
+```
+
 ## Feishu
 
 Reveal 支持两种飞书接入：

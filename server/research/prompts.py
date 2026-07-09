@@ -301,8 +301,9 @@ def _agent_message_chat_guidance() -> str:
         )
         lines.append(
             "如果用户要现在看关注股票的技术面，调用 technical_watch_report；"
-            "报告优先使用 Finnhub 行情和公司新闻；"
-            "K 线不足时可用 Longbridge/yfinance 补历史技术指标。"
+            "报告使用 OHLCV 生成均线、MACD、RSI、KDJ、布林带、ADX、OBV、K线形态、"
+            "海龟突破、支撑/阻力、Longbridge 资金/逐笔/盘口/做空线索和盘中公司新闻；"
+            "优先用 Longbridge K 线/新闻补全技术指标。"
         )
     if is_capability_enabled("portfolio.holding_marker"):
         lines.append(

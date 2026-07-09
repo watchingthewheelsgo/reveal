@@ -123,22 +123,23 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.longbridge_movers_market, "US")
         self.assertEqual(settings.longbridge_movers_interval_seconds, 300)
 
-    def test_longbridge_cli_can_configure_kline_without_oauth_file(self):
+    def test_longbridge_oauth_file_configures_kline(self):
         with patch.dict(
             os.environ,
             {
                 "LONGBRIDGE_ENABLED": "true",
-                "LONGBRIDGE_OAUTH_TOKEN_PATH": "",
-                "LONGBRIDGE_CLI_ENABLED": "true",
-                "LONGBRIDGE_CLI_COMMAND": "longbridge",
+                "LONGBRIDGE_OAUTH_TOKEN_PATH": "/app/secrets/longbridge/reveal-oauth.json",
             },
             clear=False,
         ):
             settings = self.build_settings()
 
-        self.assertFalse(settings.is_longbridge_configured())
+        self.assertTrue(settings.is_longbridge_configured())
         self.assertTrue(settings.is_longbridge_kline_configured())
-        self.assertEqual(settings.longbridge_cli_command, "longbridge")
+        self.assertEqual(
+            settings.longbridge_oauth_token_path,
+            "/app/secrets/longbridge/reveal-oauth.json",
+        )
 
     def test_opportunity_brief_settings_are_configurable(self):
         with patch.dict(

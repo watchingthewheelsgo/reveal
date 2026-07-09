@@ -87,11 +87,11 @@ async def cmd_technical_watch(ctx: BotContext, adapter):
         add_technical_watch,
         format_technical_watch_add_result,
         format_technical_watch_list,
-        format_technical_watch_report,
         get_technical_watch_list_payload,
         get_technical_watch_report_payload,
         platform_for_adapter,
         remove_technical_watch,
+        send_technical_watch_report,
     )
 
     sub = ctx.args[0].lower() if ctx.args else "list"
@@ -125,8 +125,11 @@ async def cmd_technical_watch(ctx: BotContext, adapter):
 
     if sub in {"run", "report", "check"}:
         await adapter.send_message(ctx.chat_id, "🔎 正在生成关注股票技术分析...")
-        payload = await get_technical_watch_report_payload(ctx.chat_id)
-        await adapter.send_message(ctx.chat_id, format_technical_watch_report(payload))
+        payload = await get_technical_watch_report_payload(
+            ctx.chat_id,
+            platform=platform_for_adapter(adapter),
+        )
+        await send_technical_watch_report(adapter, ctx.chat_id, payload)
         return
 
     await adapter.send_message(

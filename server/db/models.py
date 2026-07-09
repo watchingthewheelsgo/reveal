@@ -152,6 +152,82 @@ class TechnicalWatch(Base):
     )
 
 
+class MarketDataCache(Base):
+    __tablename__ = "market_data_cache"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    cache_key: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    provider: Mapped[str] = mapped_column(String(30), index=True)
+    data_type: Mapped[str] = mapped_column(String(30), index=True)
+    symbol: Mapped[str] = mapped_column(String(30), index=True)
+    payload: Mapped[dict | list] = mapped_column(JSON)
+    saved_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
+
+
+class MarketCandle(Base):
+    __tablename__ = "market_candles"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(30), index=True)
+    symbol: Mapped[str] = mapped_column(String(30), index=True)
+    period: Mapped[str] = mapped_column(String(20), index=True)
+    candle_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    open: Mapped[float | None] = mapped_column(Float, nullable=True)
+    high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume: Mapped[float | None] = mapped_column(Float, nullable=True)
+    turnover: Mapped[float | None] = mapped_column(Float, nullable=True)
+    raw_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "provider",
+            "symbol",
+            "period",
+            "candle_at",
+            name="uq_market_candle_provider_symbol_period_time",
+        ),
+    )
+
+
+class TechnicalWatchReport(Base):
+    __tablename__ = "technical_watch_reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    report_date: Mapped[date] = mapped_column(Date, index=True)
+    ticker: Mapped[str] = mapped_column(String(20), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100), index=True)
+    platform: Mapped[str] = mapped_column(String(20), default="auto", index=True)
+    status: Mapped[str] = mapped_column(String(30), default="ok", index=True)
+    source: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    current_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    support_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    resistance_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    indicator_signal: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    indicator_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume_state: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    volume_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    report_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "report_date",
+            "ticker",
+            "chat_id",
+            "platform",
+            name="uq_technical_watch_report_date_ticker_chat_platform",
+        ),
+    )
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Regulatory Event Alerts
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -268,54 +268,62 @@ def _fetch_stock_data_sync(ticker: str, period: str = "6mo") -> dict | None:
 
 async def _fetch_stock_data_longbridge(ticker: str, period: str = "6mo") -> dict | None:
     settings = get_settings()
-    if not settings.is_longbridge_kline_configured():
+    count = _period_candle_count(period)
+    try:
+        from server.stock.longbridge import normalize_longbridge_symbol
+        from server.stock.market_store import load_recent_candles, save_candles
+
+        normalized_symbol = normalize_longbridge_symbol(
+            ticker,
+            market=settings.longbridge_movers_market,
+        )
+    except Exception:
+        logger.debug("Longbridge symbol normalization unavailable for {}", ticker, exc_info=True)
         return None
+
+    required_rows = _required_history_rows(count)
+    cached_history = await load_recent_candles(
+        symbol=normalized_symbol,
+        period="day",
+        limit=count,
+        max_age_seconds=settings.market_data_cache_ttl_seconds,
+    )
+    if cached_history and len(cached_history) >= required_rows:
+        return _stock_data_from_history(ticker, cached_history, source="longbridge_db")
+
+    stale_history = await load_recent_candles(
+        symbol=normalized_symbol,
+        period="day",
+        limit=count,
+        max_age_seconds=None,
+    )
+    has_stale_history = bool(stale_history and len(stale_history) >= required_rows)
+
+    if not settings.is_longbridge_kline_configured():
+        if has_stale_history and stale_history:
+            return _stock_data_from_history(ticker, stale_history, source="longbridge_db_stale")
+        return None
+
     try:
         from server.stock.longbridge import fetch_candlesticks
 
+        fetch_count = min(count, 10) if has_stale_history else count
         payload = await fetch_candlesticks(
             ticker,
             period="day",
-            count=_period_candle_count(period),
+            count=fetch_count,
             market=settings.longbridge_movers_market,
         )
-        history = _history_from_longbridge_payload(payload)
-        closes = [row["close"] for row in history]
-        volumes = [row["volume"] for row in history]
-        if len(closes) < 2:
-            return None
-
-        latest_close = closes[-1]
-        prev_close = closes[-2]
-        latest_volume = volumes[-1] if volumes else 0.0
-        avg_volume = sum(volumes) / len(volumes) if volumes else 0.0
-        return {
-            "ticker": ticker,
-            "name": ticker,
-            "sector": "Unknown",
-            "industry": "Unknown",
-            "market_cap": None,
-            "pe_ratio": None,
-            "peg_ratio": None,
-            "revenue_growth": None,
-            "current_price": latest_close,
-            "prev_close": prev_close,
-            "change_pct": (latest_close / prev_close - 1) * 100 if prev_close else 0.0,
-            "volume": latest_volume,
-            "avg_volume": avg_volume,
-            "volume_ratio": latest_volume / avg_volume if avg_volume > 0 else 1.0,
-            "high_52w": max(row["high"] for row in history if row["high"] > 0),
-            "low_52w": min(row["low"] for row in history if row["low"] > 0),
-            "rsi_14": _calc_rsi_values(closes, 14),
-            "sma_20": _calc_sma(closes, 20),
-            "sma_50": _calc_sma(closes, 50),
-            "sma_200": _calc_sma(closes, 200),
-            "beta": None,
-            "history": history,
-            "source": "longbridge",
-        }
+        latest_history = _history_from_longbridge_payload(payload)
+        await save_candles(symbol=normalized_symbol, period="day", rows=latest_history)
+        if has_stale_history and stale_history:
+            history = _merge_history_rows(stale_history, latest_history)[-count:]
+            return _stock_data_from_history(ticker, history, source="longbridge_db")
+        return _stock_data_from_history(ticker, latest_history, source="longbridge")
     except Exception:
         logger.debug("Longbridge stock history unavailable for {}", ticker, exc_info=True)
+        if has_stale_history and stale_history:
+            return _stock_data_from_history(ticker, stale_history, source="longbridge_db_stale")
         return None
 
 
@@ -396,7 +404,20 @@ async def _fetch_stock_data_nasdaq(ticker: str, period: str = "6mo") -> dict | N
 
 
 async def fetch_news(ticker: str, limit: int = 20) -> list[dict]:
-    """Fetch recent news for a ticker using Finnhub."""
+    """Fetch recent company news for a ticker.
+
+    Longbridge is preferred when available because it uses the same SDK-backed
+    market-data path as K-line. Finnhub company news is merged in as an
+    additional source when configured.
+    """
+    longbridge_news = await _fetch_news_longbridge(ticker, limit)
+    finnhub_news = await _fetch_news_finnhub(ticker, limit)
+    return _merge_news_sources([longbridge_news, finnhub_news], limit=limit)
+
+
+async def _fetch_news_finnhub(ticker: str, limit: int = 20) -> list[dict]:
+    """Fetch recent company news for a ticker using Finnhub."""
+
     settings = get_settings()
     if not settings.is_finnhub_configured():
         logger.debug("Finnhub not configured, skipping news fetch")
@@ -438,6 +459,61 @@ async def fetch_news(ticker: str, limit: int = 20) -> list[dict]:
     except Exception:
         logger.exception("Finnhub news fetch failed for {}", ticker)
         return []
+
+
+def _merge_news_sources(sources: list[list[dict]], limit: int) -> list[dict]:
+    seen: set[str] = set()
+    merged: list[dict] = []
+    for articles in sources:
+        for article in articles:
+            key = _news_dedupe_key(article)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(article)
+    return sorted(merged, key=lambda item: str(item.get("datetime") or ""), reverse=True)[:limit]
+
+
+def _news_dedupe_key(article: dict) -> str:
+    url = str(article.get("url") or "").strip().lower()
+    if url:
+        return f"url:{url}"
+    return f"headline:{str(article.get('headline') or '').strip().lower()}"
+
+
+async def _fetch_news_longbridge(ticker: str, limit: int = 20) -> list[dict]:
+    settings = get_settings()
+    if not settings.is_longbridge_kline_configured():
+        return []
+    try:
+        from server.stock.longbridge import fetch_news as fetch_longbridge_news
+
+        items = await fetch_longbridge_news(
+            ticker,
+            limit=limit,
+            market=settings.longbridge_movers_market,
+        )
+    except Exception:
+        logger.debug("Longbridge news unavailable for {}", ticker, exc_info=True)
+        return []
+
+    results: list[dict[str, Any]] = []
+    for item in items[:limit]:
+        title = str(item.get("title") or item.get("headline") or "").strip()
+        if not title:
+            continue
+        results.append(
+            {
+                "headline": title,
+                "summary": "",
+                "source": "Longbridge",
+                "url": item.get("url") or "",
+                "datetime": item.get("published_at") or item.get("datetime") or "",
+                "comments_count": item.get("comments_count"),
+                "likes_count": item.get("likes_count"),
+            }
+        )
+    return results
 
 
 async def fetch_spy_return(start_date: str) -> float | None:
@@ -591,6 +667,68 @@ def _merge_stock_data(
     return merged
 
 
+def _stock_data_from_history(
+    ticker: str,
+    history: list[dict[str, Any]],
+    source: str,
+) -> dict | None:
+    closes = [row["close"] for row in history]
+    volumes = [row["volume"] for row in history]
+    highs = [row["high"] for row in history if row["high"] > 0]
+    lows = [row["low"] for row in history if row["low"] > 0]
+    if len(closes) < 2:
+        return None
+
+    latest_close = closes[-1]
+    prev_close = closes[-2]
+    latest_volume = volumes[-1] if volumes else 0.0
+    avg_volume = sum(volumes) / len(volumes) if volumes else 0.0
+    return {
+        "ticker": ticker,
+        "name": ticker,
+        "sector": "Unknown",
+        "industry": "Unknown",
+        "market_cap": None,
+        "pe_ratio": None,
+        "peg_ratio": None,
+        "revenue_growth": None,
+        "current_price": latest_close,
+        "prev_close": prev_close,
+        "change_pct": (latest_close / prev_close - 1) * 100 if prev_close else 0.0,
+        "volume": latest_volume,
+        "avg_volume": avg_volume,
+        "volume_ratio": latest_volume / avg_volume if avg_volume > 0 else 1.0,
+        "high_52w": max(highs) if highs else None,
+        "low_52w": min(lows) if lows else None,
+        "rsi_14": _calc_rsi_values(closes, 14),
+        "sma_20": _calc_sma(closes, 20),
+        "sma_50": _calc_sma(closes, 50),
+        "sma_200": _calc_sma(closes, 200),
+        "beta": None,
+        "history": history,
+        "source": source,
+    }
+
+
+def _required_history_rows(count: int) -> int:
+    if count >= 200:
+        return 200
+    return min(count, 35)
+
+
+def _merge_history_rows(
+    older_rows: list[dict[str, Any]],
+    newer_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_date: dict[str, dict[str, Any]] = {}
+    for row in [*older_rows, *newer_rows]:
+        date_key = str(row.get("date") or row.get("time") or row.get("timestamp") or "")
+        if not date_key:
+            continue
+        by_date[date_key[:10]] = row
+    return [by_date[key] for key in sorted(by_date)]
+
+
 def _float_list(value: Any) -> list[float]:
     if not isinstance(value, list):
         return []
@@ -623,6 +761,7 @@ def _history_from_finnhub_candles(candles: dict[str, Any]) -> list[dict[str, Any
                 "low": lows[index] if index < len(lows) else close,
                 "close": close,
                 "volume": volumes[index] if index < len(volumes) else 0.0,
+                "turnover": 0.0,
             }
         )
     return rows
@@ -646,6 +785,7 @@ def _history_from_yfinance_history(history: Any) -> list[dict[str, Any]]:
                 "low": _float_or_zero(row.get("Low")),
                 "close": _float_or_zero(row.get("Close")),
                 "volume": _float_or_zero(row.get("Volume")),
+                "turnover": 0.0,
             }
         )
     return rows
@@ -669,6 +809,7 @@ def _history_from_nasdaq_rows(rows: Any) -> list[dict[str, Any]]:
                 "low": _parse_market_number(row.get("low")) or close,
                 "close": close,
                 "volume": _parse_market_number(row.get("volume")) or 0.0,
+                "turnover": 0.0,
             }
         )
     return sorted(history, key=lambda item: str(item["date"]))
@@ -691,6 +832,7 @@ def _history_from_longbridge_payload(payload: dict[str, Any]) -> list[dict[str, 
                 "low": _first_float(item, "low") or close,
                 "close": close,
                 "volume": _first_float(item, "volume", "turnover_volume") or 0.0,
+                "turnover": _first_float(item, "turnover") or 0.0,
             }
         )
     return sorted(rows, key=lambda row: str(row["date"]))

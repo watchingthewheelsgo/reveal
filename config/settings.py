@@ -89,6 +89,20 @@ class Settings(BaseSettings):
     technical_watch_allow_yfinance_fallback: bool = Field(
         default=True, alias="TECHNICAL_WATCH_ALLOW_YFINANCE_FALLBACK"
     )
+    technical_watch_chart_benchmarks: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "QQQ.US:Nasdaq 100",
+            "SPY.US:S&P 500",
+            "SMH.US:Semis",
+            "VXX.US:VIX proxy",
+        ],
+        alias="TECHNICAL_WATCH_CHART_BENCHMARKS",
+    )
+    market_data_cache_dir: str = Field(default="./data/market_cache", alias="MARKET_DATA_CACHE_DIR")
+    market_data_cache_ttl_seconds: int = Field(default=86400, alias="MARKET_DATA_CACHE_TTL_SECONDS")
+    market_data_intraday_cache_ttl_seconds: int = Field(
+        default=900, alias="MARKET_DATA_INTRADAY_CACHE_TTL_SECONDS"
+    )
 
     def is_finnhub_configured(self) -> bool:
         return bool(self.finnhub_api_key)
@@ -207,8 +221,6 @@ class Settings(BaseSettings):
         default="https://openapi.longbridge.cn", alias="LONGBRIDGE_API_BASE"
     )
     longbridge_oauth_token_path: str = Field(default="", alias="LONGBRIDGE_OAUTH_TOKEN_PATH")
-    longbridge_cli_enabled: bool = Field(default=True, alias="LONGBRIDGE_CLI_ENABLED")
-    longbridge_cli_command: str = Field(default="longbridge", alias="LONGBRIDGE_CLI_COMMAND")
     longbridge_movers_enabled: bool = Field(default=True, alias="LONGBRIDGE_MOVERS_ENABLED")
     longbridge_movers_market: str = Field(default="US", alias="LONGBRIDGE_MOVERS_MARKET")
     longbridge_movers_interval_seconds: int = Field(
@@ -221,10 +233,7 @@ class Settings(BaseSettings):
         return bool(self.longbridge_enabled and self.longbridge_oauth_token_path)
 
     def is_longbridge_kline_configured(self) -> bool:
-        return bool(
-            self.longbridge_enabled
-            and (self.longbridge_oauth_token_path or self.longbridge_cli_enabled)
-        )
+        return self.is_longbridge_configured()
 
     # Twitter monitor
     twitter_accounts: Annotated[list[str], NoDecode] = Field(
@@ -306,6 +315,11 @@ class Settings(BaseSettings):
     @classmethod
     def parse_reddit_subreddits(cls, value) -> list[str]:
         return cls._parse_string_list(value, "REDDIT_SUBREDDITS")
+
+    @field_validator("technical_watch_chart_benchmarks", mode="before")
+    @classmethod
+    def parse_technical_watch_chart_benchmarks(cls, value) -> list[str]:
+        return cls._parse_string_list(value, "TECHNICAL_WATCH_CHART_BENCHMARKS")
 
     @field_validator("enabled_capabilities", "disabled_capabilities", mode="before")
     @classmethod

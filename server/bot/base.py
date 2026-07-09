@@ -67,6 +67,27 @@ class BotAdapter(ABC):
         """Upload an external image and return an adapter-native image key if supported."""
         return None
 
+    async def upload_image_bytes(
+        self,
+        image_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        alt_text: str | None = None,
+    ) -> str | None:
+        """Upload an in-memory image and return an adapter-native image key if supported."""
+        return None
+
+    async def send_image_bytes(
+        self,
+        chat_id: str,
+        image_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        caption: str | None = None,
+    ) -> None:
+        """Send an in-memory image when the adapter supports native image messages."""
+        return None
+
     async def edit_message(self, chat_id: str, message_id: str, text: str) -> None:
         """Edit a previously sent message in-place."""
 

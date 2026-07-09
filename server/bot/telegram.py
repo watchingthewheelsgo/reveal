@@ -1,5 +1,7 @@
 """Telegram Bot implementation using python-telegram-bot."""
 
+from io import BytesIO
+
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -65,6 +67,18 @@ class TelegramBot(BotAdapter):
         # Telegram uses Markdown messages; card dict is converted to formatted text
         text = self._format_card(card)
         await self.send_message(chat_id, text, parse_mode="Markdown")
+
+    async def send_image_bytes(
+        self,
+        chat_id: str,
+        image_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        caption: str | None = None,
+    ) -> None:
+        image_stream = BytesIO(image_bytes)
+        image_stream.name = filename
+        await self.app.bot.send_photo(chat_id=chat_id, photo=image_stream, caption=caption)
 
     async def send_card_returning_id(self, chat_id: str, card: dict) -> str | None:
         text = self._format_card(card)

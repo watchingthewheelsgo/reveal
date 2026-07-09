@@ -5,8 +5,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
+
 from config import settings as settings_module
 from server.db import engine as db_engine
+from server.db.models import TechnicalWatchReport
 from server.stock.technical_watch import (
     add_technical_watch,
     build_technical_analysis_payload,
@@ -16,6 +19,7 @@ from server.stock.technical_watch import (
     get_technical_watch_report_payload,
     remove_technical_watch,
     run_technical_watch_analysis_cycle,
+    send_technical_watch_report,
 )
 
 
@@ -25,6 +29,29 @@ class DummyAdapter:
 
     async def send_message(self, chat_id: str, text: str) -> None:
         self.messages.append((chat_id, text))
+
+
+class DummyFeishuAdapter:
+    def __init__(self):
+        self.messages: list[tuple[str, str]] = []
+        self.cards: list[tuple[str, dict]] = []
+        self.uploaded_images: list[tuple[bytes, str, str | None]] = []
+
+    async def send_message(self, chat_id: str, text: str) -> None:
+        self.messages.append((chat_id, text))
+
+    async def send_card(self, chat_id: str, card: dict) -> None:
+        self.cards.append((chat_id, card))
+
+    async def upload_image_bytes(
+        self,
+        image_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        alt_text: str | None = None,
+    ) -> str | None:
+        self.uploaded_images.append((image_bytes, filename, alt_text))
+        return "img_test_key"
 
 
 class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
@@ -96,6 +123,63 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("关注建议", text)
         self.assertIn("未接入逐笔", text)
 
+    async def test_report_includes_longbridge_order_flow_when_available(self):
+        with (
+            patch(
+                "server.stock.technical_watch.fetch_stock_data",
+                new=AsyncMock(return_value=_stock_data("RKLB", source="longbridge")),
+            ),
+            patch("server.stock.technical_watch.fetch_news", new=AsyncMock(return_value=[])),
+            patch(
+                "server.stock.technical_watch._fetch_order_flow_snapshot",
+                new=AsyncMock(return_value=_order_flow()),
+            ),
+            patch(
+                "server.stock.technical_watch._comparison_chart_snapshot",
+                new=AsyncMock(return_value=_comparison_chart()),
+            ),
+        ):
+            report = await build_technical_analysis_payload("rklb")
+
+        self.assertTrue(report["order_flow"]["available"])
+        self.assertTrue(any("已接入 Longbridge" in note for note in report["data_notes"]))
+        self.assertFalse(any("未接入逐笔" in note for note in report["data_notes"]))
+
+        text = format_technical_watch_report({"items": [report]})
+        self.assertIn("资金/大单", text)
+        self.assertIn("盘口", text)
+        self.assertIn("做空成交占比", text)
+        self.assertIn("Longbridge 大单资金净流入", text)
+
+    async def test_feishu_report_embeds_chart_in_card(self):
+        adapter = DummyFeishuAdapter()
+        with (
+            patch(
+                "server.stock.technical_watch.fetch_stock_data",
+                new=AsyncMock(return_value=_stock_data("RKLB", source="longbridge")),
+            ),
+            patch("server.stock.technical_watch.fetch_news", new=AsyncMock(return_value=[])),
+            patch(
+                "server.stock.technical_watch._fetch_order_flow_snapshot",
+                new=AsyncMock(return_value=_order_flow()),
+            ),
+            patch(
+                "server.stock.technical_watch._comparison_chart_snapshot",
+                new=AsyncMock(return_value=_comparison_chart()),
+            ),
+        ):
+            report = await build_technical_analysis_payload("rklb")
+            await send_technical_watch_report(adapter, "chat-1", {"items": [report]})
+
+        self.assertEqual(adapter.messages, [])
+        self.assertEqual(len(adapter.uploaded_images), 1)
+        self.assertEqual(adapter.uploaded_images[0][1], "RKLB-technical-chart.png")
+        self.assertEqual(len(adapter.cards), 1)
+        elements = adapter.cards[0][1]["body"]["elements"]
+        self.assertEqual(elements[0]["tag"], "img")
+        self.assertEqual(elements[0]["img_key"], "img_test_key")
+        self.assertTrue(any("资金/大单" in str(element) for element in elements))
+
     async def test_report_payload_and_cycle_push_per_chat(self):
         await add_technical_watch("AAPL", "chat-1", platform="telegram")
         await add_technical_watch("MSFT", "chat-1", platform="telegram")
@@ -111,7 +195,7 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=[_company_news("Company updates guidance")]),
             ),
         ):
-            payload = await get_technical_watch_report_payload("chat-1")
+            payload = await get_technical_watch_report_payload("chat-1", platform="telegram")
             pushed = await run_technical_watch_analysis_cycle({"telegram": adapter})
 
         self.assertEqual(payload["count"], 2)
@@ -121,8 +205,20 @@ class TechnicalWatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("AAPL", adapter.messages[0][1])
         self.assertIn("MSFT", adapter.messages[0][1])
 
+        session_factory = db_engine.get_session_factory()
+        async with session_factory() as session:
+            result = await session.execute(
+                select(TechnicalWatchReport).order_by(TechnicalWatchReport.ticker.asc())
+            )
+            reports = result.scalars().all()
+        self.assertEqual([item.ticker for item in reports], ["AAPL", "MSFT"])
+        self.assertEqual({item.platform for item in reports}, {"telegram"})
+        self.assertTrue(all(item.report_text for item in reports))
+        self.assertTrue(all(item.payload for item in reports))
+        self.assertTrue(any(item.volume_state == "放量" for item in reports))
 
-def _stock_data(ticker: str) -> dict:
+
+def _stock_data(ticker: str, source: str = "finnhub") -> dict:
     history = []
     for index in range(80):
         close = 100.0 + index * 0.3
@@ -146,7 +242,80 @@ def _stock_data(ticker: str) -> dict:
         "change_pct": (history[-1]["close"] / history[-2]["close"] - 1) * 100,
         "rsi_14": 66.0,
         "history": history,
-        "source": "finnhub",
+        "source": source,
+        "history_source": source,
+    }
+
+
+def _order_flow() -> dict:
+    return {
+        "available": True,
+        "source": "longbridge",
+        "capital": {
+            "available": True,
+            "direction": "净流入",
+            "net_total": 16_232.0,
+            "net_large": 420_000.0,
+        },
+        "capital_flow": {
+            "available": True,
+            "trend": "上行",
+            "latest_inflow": 18_100.0,
+        },
+        "trades": {
+            "available": True,
+            "net_active_notional": 320_000.0,
+            "total_notional": 900_000.0,
+            "largest_trade": {
+                "direction": "Up",
+                "notional": 260_000.0,
+                "price": 130.0,
+            },
+            "large_trades": [{"notional": 260_000.0}],
+        },
+        "depth": {
+            "available": True,
+            "pressure": "买盘厚",
+            "bid_volume": 2200.0,
+            "ask_volume": 800.0,
+            "imbalance_pct": 46.7,
+            "spread": 0.04,
+        },
+        "trade_stats": {
+            "available": True,
+            "net_buy_amount": 180_000.0,
+            "buy_ratio_pct": 58.0,
+        },
+        "short_trades": {
+            "available": True,
+            "short_rate_pct": 52.32,
+        },
+    }
+
+
+def _comparison_chart() -> dict:
+    dates = [f"2026-02-{index + 1:02d}" for index in range(10)]
+    return {
+        "title": "RKLB vs market benchmarks",
+        "unit": "% from first close",
+        "series": [
+            {
+                "label": "RKLB",
+                "symbol": "RKLB",
+                "color": "#ef4444",
+                "dates": dates,
+                "values": [0.0, 1.0, 2.5, 1.8, 3.6, 5.2, 4.8, 7.1, 9.2, 11.0],
+                "latest": 11.0,
+            },
+            {
+                "label": "Nasdaq 100",
+                "symbol": "QQQ.US",
+                "color": "#2563eb",
+                "dates": dates,
+                "values": [0.0, 0.3, 0.8, 0.7, 1.2, 1.9, 1.6, 2.3, 2.8, 3.1],
+                "latest": 3.1,
+            },
+        ],
     }
 
 

@@ -25,6 +25,7 @@ dependencies = [
     "tzdata>=2026.2",
     "asyncpg>=0.31.0",
     "praw>=8.0.1",
+    "longbridge>=4.3.3",
 ]
 
 [project.scripts]

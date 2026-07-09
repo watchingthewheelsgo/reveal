@@ -12,9 +12,6 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
             settings_module.global_settings.market_data_allow_yfinance_fallback
         )
         self.original_longbridge_enabled = settings_module.global_settings.longbridge_enabled
-        self.original_longbridge_cli_enabled = (
-            settings_module.global_settings.longbridge_cli_enabled
-        )
         self.original_longbridge_oauth_token_path = (
             settings_module.global_settings.longbridge_oauth_token_path
         )
@@ -27,9 +24,6 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
             self.original_allow_yfinance
         )
         settings_module.global_settings.longbridge_enabled = self.original_longbridge_enabled
-        settings_module.global_settings.longbridge_cli_enabled = (
-            self.original_longbridge_cli_enabled
-        )
         settings_module.global_settings.longbridge_oauth_token_path = (
             self.original_longbridge_oauth_token_path
         )
@@ -169,11 +163,10 @@ class StockDataProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["current_price"], 30.0)
         self.assertEqual(result["sma_20"], 25.0)
 
-    async def test_fetch_stock_data_uses_longbridge_cli_kline_without_oauth_file(self):
+    async def test_fetch_stock_data_uses_longbridge_sdk_kline_with_oauth_file(self):
         settings_module.global_settings.finnhub_api_key = ""
         settings_module.global_settings.longbridge_enabled = True
-        settings_module.global_settings.longbridge_cli_enabled = True
-        settings_module.global_settings.longbridge_oauth_token_path = ""
+        settings_module.global_settings.longbridge_oauth_token_path = "/tmp/reveal-oauth.json"
         rows = [
             {
                 "time": f"2026-06-{day:02d}T04:00:00Z",
