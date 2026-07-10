@@ -21,6 +21,8 @@ LONGBRIDGE_QUERY_HOME_HOST="${LONGBRIDGE_QUERY_HOME_HOST:-/opt/reveal/secrets/lo
 LONGBRIDGE_QUERY_HOME_CONTAINER="${LONGBRIDGE_QUERY_HOME_CONTAINER:-/app/secrets/longbridge-home}"
 LONGBRIDGE_QUERY_COMMAND="${LONGBRIDGE_QUERY_COMMAND:-longbridge}"
 LONGBRIDGE_QUERY_REQUIRED="${LONGBRIDGE_QUERY_REQUIRED:-true}"
+LONGBRIDGE_QUERY_HOME_SYNC="${LONGBRIDGE_QUERY_HOME_SYNC:-true}"
+LONGBRIDGE_QUERY_HOME_SOURCE="${LONGBRIDGE_QUERY_HOME_SOURCE:-}"
 LONGBRIDGE_SMOKE_SYMBOL="${LONGBRIDGE_SMOKE_SYMBOL:-RKLB.US}"
 
 OLD_CONTAINER=""
@@ -97,6 +99,84 @@ resolve_longbridge_token_path() {
   done
 }
 
+resolve_longbridge_query_source() {
+  local candidates=()
+  if [[ -n "${LONGBRIDGE_QUERY_HOME_SOURCE:-}" ]]; then
+    candidates+=("$LONGBRIDGE_QUERY_HOME_SOURCE")
+  else
+    candidates+=("${HOME}/.longbridge")
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+      local sudo_home=""
+      local passwd_entry=""
+      passwd_entry="$(getent passwd "$SUDO_USER" 2>/dev/null || true)"
+      if [[ -n "$passwd_entry" ]]; then
+        sudo_home="${passwd_entry#*:*:*:*:*:}"
+        sudo_home="${sudo_home%%:*}"
+      fi
+      if [[ -z "$sudo_home" && -d "/home/${SUDO_USER}" ]]; then
+        sudo_home="/home/${SUDO_USER}"
+      fi
+      if [[ -z "$sudo_home" && -d "/Users/${SUDO_USER}" ]]; then
+        sudo_home="/Users/${SUDO_USER}"
+      fi
+      if [[ -n "$sudo_home" ]]; then
+        candidates+=("${sudo_home}/.longbridge")
+      fi
+    fi
+  fi
+
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ -d "$candidate/openapi" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+    if [[ -d "$candidate/.longbridge/openapi" ]]; then
+      printf '%s\n' "$candidate/.longbridge"
+      return
+    fi
+    if [[ -d "$candidate/.longbridge" ]]; then
+      printf '%s\n' "$candidate/.longbridge"
+      return
+    fi
+    if [[ -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+}
+
+sync_longbridge_query_home() {
+  if ! truthy "$LONGBRIDGE_QUERY_HOME_SYNC"; then
+    warn "Longbridge query home sync disabled by LONGBRIDGE_QUERY_HOME_SYNC=${LONGBRIDGE_QUERY_HOME_SYNC}"
+    return
+  fi
+
+  local source
+  source="$(resolve_longbridge_query_source || true)"
+  if [[ -z "$source" || ! -d "$source" ]]; then
+    warn "Longbridge CLI auth source not found."
+    warn "Run '${LONGBRIDGE_QUERY_COMMAND} auth login' on this host, or set LONGBRIDGE_QUERY_HOME_SOURCE=/path/to/.longbridge"
+    return
+  fi
+
+  local source_real
+  source_real="$(cd "$source" && pwd -P)"
+  local target_parent_real
+  target_parent_real="$(cd "$LONGBRIDGE_QUERY_HOME_HOST" && pwd -P)"
+  local target="${LONGBRIDGE_QUERY_HOME_HOST}/.longbridge"
+
+  if [[ "$source_real" == "${target_parent_real}/.longbridge" ]]; then
+    log "Longbridge CLI auth source already uses container-mounted home: ${source_real}"
+    return
+  fi
+
+  mkdir -p "$target"
+  cp -a "${source_real}/." "$target/"
+  chmod -R go-rwx "$target" || true
+  log "Longbridge CLI auth synced: ${source_real} -> ${target}"
+}
+
 trap rollback_on_error EXIT
 
 need_cmd git
@@ -119,6 +199,7 @@ LONG_BRIDGE_TOKEN_HOST_PATH="$(resolve_longbridge_token_path || true)"
 
 mkdir -p "$LONGBRIDGE_QUERY_HOME_HOST"
 chmod 700 "$LONGBRIDGE_QUERY_HOME_HOST" || true
+sync_longbridge_query_home
 
 if [[ -n "$LONG_BRIDGE_TOKEN_HOST_PATH" && -f "$LONG_BRIDGE_TOKEN_HOST_PATH" ]]; then
   LONG_BRIDGE_TOKEN_HOST_DIR="$(cd "$(dirname "$LONG_BRIDGE_TOKEN_HOST_PATH")" && pwd)"
@@ -166,6 +247,14 @@ if truthy "$LONGBRIDGE_QUERY_REQUIRED"; then
     "$LONGBRIDGE_QUERY_COMMAND" check --format json >/dev/null; then
     cat >&2 <<EOF
 ERROR: Longbridge query auth check failed inside Docker.
+
+The update script already synced host Longbridge CLI auth from:
+  ${LONGBRIDGE_QUERY_HOME_SOURCE:-${HOME}/.longbridge}
+to the mounted Docker home:
+  ${LONGBRIDGE_QUERY_HOME_HOST}/.longbridge
+
+If host CLI auth works under a different user or path, rerun with:
+  LONGBRIDGE_QUERY_HOME_SOURCE=/path/to/.longbridge ${0}
 
 Generate or refresh the container-local Longbridge terminal auth in the mounted home:
   docker run --rm -it \\
