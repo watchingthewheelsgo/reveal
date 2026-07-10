@@ -90,13 +90,21 @@ Longbridge OAuth token 会自动从以下位置发现并挂载到容器
 LONGBRIDGE_HOST_TOKEN_PATH=/path/to/reveal-oauth.json scripts/docker-update.sh
 ```
 
-Longbridge Terminal CLI 的登录态需要保存在容器自己的持久化 HOME 中：
-`/opt/reveal/secrets/longbridge-home` 会挂载到容器内
-`/app/secrets/longbridge-home`。宿主机用户的 `~/.longbridge` 不能直接复用；
-token 可能无法在容器里解密。首次部署或 token 失效时，在容器挂载的 HOME
-里登录一次：
+Longbridge Terminal CLI 支持两种 Docker 认证模式：
+
+- `LONGBRIDGE_QUERY_AUTH_MODE=auto` 默认值。脚本会优先尝试复用宿主机
+  `~/.longbridge/openapi/cli-auth`，同时只读挂载宿主机 `/etc/machine-id`
+  和 `/var/lib/dbus/machine-id`，让容器里的 CLI 使用同一份 machine-derived key。
+- `LONGBRIDGE_QUERY_AUTH_MODE=container` 使用容器自己的持久化 HOME：
+  `/opt/reveal/secrets/longbridge-home` 会挂载到容器内
+  `/app/secrets/longbridge-home`。
+
+如果宿主机 auth 在容器里仍然无法解密，改用 container 模式并在容器挂载的
+HOME 里登录一次：
 
 ```bash
+LONGBRIDGE_QUERY_AUTH_MODE=container scripts/docker-update.sh
+
 docker run --rm -it \
   -e HOME=/app/secrets/longbridge-home \
   -v /opt/reveal/secrets/longbridge-home:/app/secrets/longbridge-home:rw \
