@@ -90,12 +90,10 @@ Longbridge OAuth token 会自动从以下位置发现并挂载到容器
 LONGBRIDGE_HOST_TOKEN_PATH=/path/to/reveal-oauth.json scripts/docker-update.sh
 ```
 
-Longbridge Terminal CLI 的登录态也会在每次更新时自动同步到容器挂载目录。
-默认从当前执行用户的 `~/.longbridge` 同步到
-`/opt/reveal/secrets/longbridge-home/.longbridge`，并挂载为容器内
-`/app/secrets/longbridge-home/.longbridge`。如果通过 `sudo` 运行脚本，
-脚本也会尝试同步 `SUDO_USER` 对应用户的 `~/.longbridge`。
-所以在 VPS 上运行脚本的用户需要先能通过：
+Longbridge Terminal CLI 的登录态也会在每次更新时挂载进容器。
+默认使用当前执行用户的 `~/.longbridge`，并在容器里保持同一个
+HOME 路径；如果通过 `sudo` 运行脚本，脚本也会尝试使用 `SUDO_USER`
+对应用户的 `~/.longbridge`。所以在 VPS 上运行脚本的用户需要先能通过：
 
 ```bash
 longbridge check --format json
