@@ -21,13 +21,11 @@ LONGBRIDGE_QUERY_HOME_HOST="${LONGBRIDGE_QUERY_HOME_HOST:-/opt/reveal/secrets/lo
 LONGBRIDGE_QUERY_HOME_CONTAINER="${LONGBRIDGE_QUERY_HOME_CONTAINER:-/app/secrets/longbridge-home}"
 LONGBRIDGE_QUERY_COMMAND="${LONGBRIDGE_QUERY_COMMAND:-longbridge}"
 LONGBRIDGE_QUERY_REQUIRED="${LONGBRIDGE_QUERY_REQUIRED:-true}"
-LONGBRIDGE_QUERY_HOME_SYNC="${LONGBRIDGE_QUERY_HOME_SYNC:-true}"
-LONGBRIDGE_QUERY_HOME_SOURCE="${LONGBRIDGE_QUERY_HOME_SOURCE:-}"
+LONGBRIDGE_QUERY_AUTH_AUTO_LOGIN="${LONGBRIDGE_QUERY_AUTH_AUTO_LOGIN:-true}"
 LONGBRIDGE_TERMINAL_VERSION="${LONGBRIDGE_TERMINAL_VERSION:-}"
 LONGBRIDGE_SMOKE_SYMBOL="${LONGBRIDGE_SMOKE_SYMBOL:-RKLB.US}"
 
 OLD_CONTAINER=""
-LONG_BRIDGE_QUERY_SOURCE_PATH=""
 LONG_BRIDGE_QUERY_HOME_EFFECTIVE_CONTAINER="$LONGBRIDGE_QUERY_HOME_CONTAINER"
 
 log() {
@@ -102,6 +100,40 @@ resolve_longbridge_token_path() {
   done
 }
 
+longbridge_query_auth_help() {
+  cat >&2 <<EOF
+Generate or refresh Longbridge Terminal auth inside the Docker-mounted home:
+  docker run --rm -it \\
+    -e HOME=${LONGBRIDGE_QUERY_HOME_CONTAINER} \\
+    -v ${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw \\
+    ${IMAGE_NAME} \\
+    ${LONGBRIDGE_QUERY_COMMAND} auth login
+
+Or with an auth code:
+  docker run --rm -it \\
+    -e HOME=${LONGBRIDGE_QUERY_HOME_CONTAINER} \\
+    -v ${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw \\
+    ${IMAGE_NAME} \\
+    ${LONGBRIDGE_QUERY_COMMAND} auth login --auth-code '<CODE_FROM_OPEN_LONGBRIDGE_CONNECT>'
+
+Then rerun ${0}.
+EOF
+}
+
+backup_invalid_longbridge_query_auth() {
+  local openapi_dir="${LONGBRIDGE_QUERY_HOME_HOST}/.longbridge/openapi"
+  if [[ ! -d "$openapi_dir" ]]; then
+    return
+  fi
+
+  local backup_dir="${LONGBRIDGE_QUERY_HOME_HOST}/.longbridge/openapi.invalid.$(date +%Y%m%d%H%M%S)"
+  if mv "$openapi_dir" "$backup_dir"; then
+    warn "Backed up invalid Longbridge CLI auth: ${openapi_dir} -> ${backup_dir}"
+  else
+    warn "Could not back up invalid Longbridge CLI auth: ${openapi_dir}"
+  fi
+}
+
 detect_longbridge_terminal_version() {
   if [[ -n "${LONGBRIDGE_TERMINAL_VERSION:-}" ]]; then
     if [[ "$LONGBRIDGE_TERMINAL_VERSION" == v* ]]; then
@@ -125,85 +157,6 @@ detect_longbridge_terminal_version() {
   printf 'v0.24.0\n'
 }
 
-resolve_longbridge_query_source() {
-  local candidates=()
-  if [[ -n "${LONGBRIDGE_QUERY_HOME_SOURCE:-}" ]]; then
-    candidates+=("$LONGBRIDGE_QUERY_HOME_SOURCE")
-  else
-    candidates+=("${HOME}/.longbridge")
-    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-      local sudo_home=""
-      local passwd_entry=""
-      passwd_entry="$(getent passwd "$SUDO_USER" 2>/dev/null || true)"
-      if [[ -n "$passwd_entry" ]]; then
-        sudo_home="${passwd_entry#*:*:*:*:*:}"
-        sudo_home="${sudo_home%%:*}"
-      fi
-      if [[ -z "$sudo_home" && -d "/home/${SUDO_USER}" ]]; then
-        sudo_home="/home/${SUDO_USER}"
-      fi
-      if [[ -z "$sudo_home" && -d "/Users/${SUDO_USER}" ]]; then
-        sudo_home="/Users/${SUDO_USER}"
-      fi
-      if [[ -n "$sudo_home" ]]; then
-        candidates+=("${sudo_home}/.longbridge")
-      fi
-    fi
-  fi
-
-  local candidate
-  for candidate in "${candidates[@]}"; do
-    if [[ -d "$candidate/openapi" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-    if [[ -d "$candidate/.longbridge/openapi" ]]; then
-      printf '%s\n' "$candidate/.longbridge"
-      return
-    fi
-    if [[ -d "$candidate/.longbridge" ]]; then
-      printf '%s\n' "$candidate/.longbridge"
-      return
-    fi
-    if [[ -d "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-  done
-}
-
-sync_longbridge_query_home() {
-  if ! truthy "$LONGBRIDGE_QUERY_HOME_SYNC"; then
-    warn "Longbridge query home sync disabled by LONGBRIDGE_QUERY_HOME_SYNC=${LONGBRIDGE_QUERY_HOME_SYNC}"
-    return
-  fi
-
-  local source
-  source="$(resolve_longbridge_query_source || true)"
-  if [[ -z "$source" || ! -d "$source" ]]; then
-    warn "Longbridge CLI auth source not found."
-    warn "Run '${LONGBRIDGE_QUERY_COMMAND} auth login' on this host, or set LONGBRIDGE_QUERY_HOME_SOURCE=/path/to/.longbridge"
-    return
-  fi
-
-  local source_real
-  source_real="$(cd "$source" && pwd -P)"
-  LONG_BRIDGE_QUERY_SOURCE_PATH="$source_real"
-  local target_parent_real
-  target_parent_real="$(cd "$LONGBRIDGE_QUERY_HOME_HOST" && pwd -P)"
-  local target="${LONGBRIDGE_QUERY_HOME_HOST}/.longbridge"
-
-  if [[ "$source_real" == "${target_parent_real}/.longbridge" ]]; then
-    log "Longbridge CLI auth source already uses container-mounted home: ${source_real}"
-    return
-  fi
-
-  mkdir -p "$target"
-  cp -a "${source_real}/." "$target/"
-  chmod -R go-rwx "$target" || true
-  log "Longbridge CLI auth synced: ${source_real} -> ${target}"
-}
-
 trap rollback_on_error EXIT
 
 need_cmd git
@@ -221,21 +174,7 @@ LONG_BRIDGE_TOKEN_HOST_PATH="$(resolve_longbridge_token_path || true)"
 
 mkdir -p "$LONGBRIDGE_QUERY_HOME_HOST"
 chmod 700 "$LONGBRIDGE_QUERY_HOME_HOST" || true
-sync_longbridge_query_home
-
-LONG_BRIDGE_QUERY_MOUNT_ARGS=(
-  -v "${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw"
-)
-if [[ -n "$LONG_BRIDGE_QUERY_SOURCE_PATH" ]]; then
-  LONG_BRIDGE_QUERY_SOURCE_HOME="$(dirname "$LONG_BRIDGE_QUERY_SOURCE_PATH")"
-  LONG_BRIDGE_QUERY_HOME_EFFECTIVE_CONTAINER="$LONG_BRIDGE_QUERY_SOURCE_HOME"
-  LONG_BRIDGE_QUERY_MOUNT_ARGS=(
-    -v "${LONG_BRIDGE_QUERY_SOURCE_PATH}:${LONG_BRIDGE_QUERY_SOURCE_HOME}/.longbridge:rw"
-  )
-  log "Longbridge query will use host CLI auth home: ${LONG_BRIDGE_QUERY_SOURCE_HOME}"
-else
-  log "Longbridge query home will be mounted: ${LONGBRIDGE_QUERY_HOME_HOST} -> ${LONGBRIDGE_QUERY_HOME_CONTAINER}"
-fi
+log "Longbridge query home will be mounted: ${LONGBRIDGE_QUERY_HOME_HOST} -> ${LONGBRIDGE_QUERY_HOME_CONTAINER}"
 
 LONG_BRIDGE_QUERY_DOCKER_ARGS=(
   -e "HOME=${LONG_BRIDGE_QUERY_HOME_EFFECTIVE_CONTAINER}"
@@ -243,7 +182,7 @@ LONG_BRIDGE_QUERY_DOCKER_ARGS=(
   -e "LONGBRIDGE_QUERY_ENABLED=true"
   -e "LONGBRIDGE_QUERY_COMMAND=${LONGBRIDGE_QUERY_COMMAND}"
   -e "LONGBRIDGE_QUERY_HOME=${LONG_BRIDGE_QUERY_HOME_EFFECTIVE_CONTAINER}"
-  "${LONG_BRIDGE_QUERY_MOUNT_ARGS[@]}"
+  -v "${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw"
 )
 
 if [[ -n "$LONG_BRIDGE_TOKEN_HOST_PATH" && -f "$LONG_BRIDGE_TOKEN_HOST_PATH" ]]; then
@@ -291,29 +230,38 @@ if truthy "$LONGBRIDGE_QUERY_REQUIRED"; then
     "$LONGBRIDGE_QUERY_COMMAND" --version
 
   log "Longbridge query preflight: auth/API check"
-  if ! docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
-    "$LONGBRIDGE_QUERY_COMMAND" check --format json; then
-    cat >&2 <<EOF
-ERROR: Longbridge query auth check failed inside Docker.
-
-The update script already synced host Longbridge CLI auth from:
-  ${LONGBRIDGE_QUERY_HOME_SOURCE:-${HOME}/.longbridge}
-and mounted the effective Docker HOME as:
-  ${LONG_BRIDGE_QUERY_HOME_EFFECTIVE_CONTAINER}
-
-If host CLI auth works under a different user or path, rerun with:
-  LONGBRIDGE_QUERY_HOME_SOURCE=/path/to/.longbridge ${0}
-
-Generate or refresh the container-local Longbridge terminal auth in the mounted home:
-  docker run --rm -it \\
-    -e HOME=${LONGBRIDGE_QUERY_HOME_CONTAINER} \\
-    -v ${LONGBRIDGE_QUERY_HOME_HOST}:${LONGBRIDGE_QUERY_HOME_CONTAINER}:rw \\
-    ${IMAGE_NAME} \\
-    ${LONGBRIDGE_QUERY_COMMAND} auth login --auth-code '<CODE_FROM_OPEN_LONGBRIDGE_CONNECT>'
-
-Then rerun ${0}.
-EOF
+  LONG_BRIDGE_CHECK_OUTPUT="$(docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
+    "$LONGBRIDGE_QUERY_COMMAND" check --format json 2>&1)" || {
+    printf '%s\n' "$LONG_BRIDGE_CHECK_OUTPUT" >&2
+    longbridge_query_auth_help
     exit 1
+  }
+  printf '%s\n' "$LONG_BRIDGE_CHECK_OUTPUT"
+
+  if [[ "$LONG_BRIDGE_CHECK_OUTPUT" != *'"token": "valid"'* ]]; then
+    warn "Longbridge query auth is not valid inside Docker."
+    if truthy "$LONGBRIDGE_QUERY_AUTH_AUTO_LOGIN" && [[ -t 0 && -t 1 ]]; then
+      if [[ "$LONG_BRIDGE_CHECK_OUTPUT" == *"Failed to decrypt auth token"* ]]; then
+        backup_invalid_longbridge_query_auth
+      fi
+      log "Start Longbridge auth login inside Docker-mounted home"
+      docker run --rm -it "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
+        "$LONGBRIDGE_QUERY_COMMAND" auth login
+
+      log "Longbridge query preflight: auth/API recheck"
+      LONG_BRIDGE_CHECK_OUTPUT="$(docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
+        "$LONGBRIDGE_QUERY_COMMAND" check --format json 2>&1)" || {
+        printf '%s\n' "$LONG_BRIDGE_CHECK_OUTPUT" >&2
+        longbridge_query_auth_help
+        exit 1
+      }
+      printf '%s\n' "$LONG_BRIDGE_CHECK_OUTPUT"
+    fi
+
+    if [[ "$LONG_BRIDGE_CHECK_OUTPUT" != *'"token": "valid"'* ]]; then
+      longbridge_query_auth_help
+      exit 1
+    fi
   fi
 
   log "Longbridge query preflight: K-line smoke test ${LONGBRIDGE_SMOKE_SYMBOL}"

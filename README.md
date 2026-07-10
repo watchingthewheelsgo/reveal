@@ -90,19 +90,31 @@ Longbridge OAuth token 会自动从以下位置发现并挂载到容器
 LONGBRIDGE_HOST_TOKEN_PATH=/path/to/reveal-oauth.json scripts/docker-update.sh
 ```
 
-Longbridge Terminal CLI 的登录态也会在每次更新时挂载进容器。
-默认使用当前执行用户的 `~/.longbridge`，并在容器里保持同一个
-HOME 路径；如果通过 `sudo` 运行脚本，脚本也会尝试使用 `SUDO_USER`
-对应用户的 `~/.longbridge`。所以在 VPS 上运行脚本的用户需要先能通过：
+Longbridge Terminal CLI 的登录态需要保存在容器自己的持久化 HOME 中：
+`/opt/reveal/secrets/longbridge-home` 会挂载到容器内
+`/app/secrets/longbridge-home`。宿主机用户的 `~/.longbridge` 不能直接复用；
+token 可能无法在容器里解密。首次部署或 token 失效时，在容器挂载的 HOME
+里登录一次：
 
 ```bash
-longbridge check --format json
+docker run --rm -it \
+  -e HOME=/app/secrets/longbridge-home \
+  -v /opt/reveal/secrets/longbridge-home:/app/secrets/longbridge-home:rw \
+  reveal:latest \
+  longbridge auth login
 ```
 
-如果 CLI 登录态在其他路径：
+`scripts/docker-update.sh` 会在预检阶段检查 `token == valid`；如果当前终端可交互，
+也会尝试自动进入容器内的 `longbridge auth login`。如果检测到旧 auth 文件无法解密，
+脚本会先把 `/opt/reveal/secrets/longbridge-home/.longbridge/openapi` 备份为
+`openapi.invalid.<timestamp>`，再重新登录。
 
 ```bash
-LONGBRIDGE_QUERY_HOME_SOURCE=/path/to/.longbridge scripts/docker-update.sh
+docker run --rm \
+  -e HOME=/app/secrets/longbridge-home \
+  -v /opt/reveal/secrets/longbridge-home:/app/secrets/longbridge-home:rw \
+  reveal:latest \
+  longbridge kline RKLB.US --period day --count 5 --adjust none --format json
 ```
 
 Docker 镜像里的 Longbridge Terminal 版本默认会跟随宿主机
