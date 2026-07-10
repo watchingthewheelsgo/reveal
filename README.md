@@ -105,6 +105,13 @@ longbridge check --format json
 LONGBRIDGE_QUERY_HOME_SOURCE=/path/to/.longbridge scripts/docker-update.sh
 ```
 
+Docker 镜像里的 Longbridge Terminal 版本默认会跟随宿主机
+`longbridge --version`；必要时可以手动覆盖：
+
+```bash
+LONGBRIDGE_TERMINAL_VERSION=v0.23.0 scripts/docker-update.sh
+```
+
 常用覆盖项：
 
 ```bash

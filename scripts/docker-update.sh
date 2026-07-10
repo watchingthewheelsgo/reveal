@@ -23,6 +23,7 @@ LONGBRIDGE_QUERY_COMMAND="${LONGBRIDGE_QUERY_COMMAND:-longbridge}"
 LONGBRIDGE_QUERY_REQUIRED="${LONGBRIDGE_QUERY_REQUIRED:-true}"
 LONGBRIDGE_QUERY_HOME_SYNC="${LONGBRIDGE_QUERY_HOME_SYNC:-true}"
 LONGBRIDGE_QUERY_HOME_SOURCE="${LONGBRIDGE_QUERY_HOME_SOURCE:-}"
+LONGBRIDGE_TERMINAL_VERSION="${LONGBRIDGE_TERMINAL_VERSION:-}"
 LONGBRIDGE_SMOKE_SYMBOL="${LONGBRIDGE_SMOKE_SYMBOL:-RKLB.US}"
 
 OLD_CONTAINER=""
@@ -99,6 +100,29 @@ resolve_longbridge_token_path() {
       return
     fi
   done
+}
+
+detect_longbridge_terminal_version() {
+  if [[ -n "${LONGBRIDGE_TERMINAL_VERSION:-}" ]]; then
+    if [[ "$LONGBRIDGE_TERMINAL_VERSION" == v* ]]; then
+      printf '%s\n' "$LONGBRIDGE_TERMINAL_VERSION"
+    else
+      printf 'v%s\n' "$LONGBRIDGE_TERMINAL_VERSION"
+    fi
+    return
+  fi
+
+  local command_name="${LONGBRIDGE_QUERY_COMMAND%% *}"
+  local version_output=""
+  if command -v "$command_name" >/dev/null 2>&1; then
+    version_output="$("$command_name" --version 2>/dev/null || true)"
+  fi
+  if [[ "$version_output" =~ ([0-9]+[.][0-9]+[.][0-9]+) ]]; then
+    printf 'v%s\n' "${BASH_REMATCH[1]}"
+    return
+  fi
+
+  printf 'v0.24.0\n'
 }
 
 resolve_longbridge_query_source() {
@@ -185,6 +209,9 @@ trap rollback_on_error EXIT
 need_cmd git
 need_cmd docker
 
+LONGBRIDGE_TERMINAL_VERSION="$(detect_longbridge_terminal_version)"
+log "Longbridge terminal image version: ${LONGBRIDGE_TERMINAL_VERSION}"
+
 if [[ ! -f "$ENV_FILE" ]]; then
   die "Missing env file: ${ENV_FILE}. Create it first or run with ENV_FILE=/path/to/.env"
 fi
@@ -253,12 +280,16 @@ git pull "$PULL_MODE"
 
 log "Build Docker image: ${IMAGE_NAME}"
 if [[ "${NO_CACHE:-}" == "1" ]]; then
-  docker build --no-cache -t "$IMAGE_NAME" .
+  docker build --no-cache --build-arg "LONGBRIDGE_TERMINAL_VERSION=${LONGBRIDGE_TERMINAL_VERSION}" -t "$IMAGE_NAME" .
 else
-  docker build -t "$IMAGE_NAME" .
+  docker build --build-arg "LONGBRIDGE_TERMINAL_VERSION=${LONGBRIDGE_TERMINAL_VERSION}" -t "$IMAGE_NAME" .
 fi
 
 if truthy "$LONGBRIDGE_QUERY_REQUIRED"; then
+  log "Longbridge query preflight: CLI version"
+  docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
+    "$LONGBRIDGE_QUERY_COMMAND" --version
+
   log "Longbridge query preflight: auth/API check"
   if ! docker run --rm "${LONG_BRIDGE_QUERY_DOCKER_ARGS[@]}" "$IMAGE_NAME" \
     "$LONGBRIDGE_QUERY_COMMAND" check --format json; then
